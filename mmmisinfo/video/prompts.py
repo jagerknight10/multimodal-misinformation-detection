@@ -2,12 +2,13 @@
 
 import json
 
-from ..benchmark.prompts import _read_skill
+from ..benchmark.prompts import _read_skill, aggregation_instructions
 from .data import model_input
 
 CHECKS = ('Check_textual_factuality', 'Check_visual_manipulation',
           'Check_cross_modal_consistency')
 TOOLS = ('inspect_clip', 'read_text', 'transcribe_audio', 'search')
+SPECIALIST_FILES = dict(zip(CHECKS, ('textual', 'visual', 'cross_modal')))
 
 BASELINE = '''Assess whether the supplied claim and video form real or misleading content.
 Use the supplied media and observations. A fake decision can concern the pairing,
@@ -46,13 +47,41 @@ def instructions(condition, route=None):
     if condition not in ('baseline', 'unified', 'routed'):
         raise ValueError('Unknown condition')
     sections = [BASELINE]
-    if condition != 'baseline':
+    if condition == 'unified':
         sections.append(_read_skill('unified'))
-    if route is not None:
+    if condition == 'routed':
+        if route is None:
+            raise ValueError('Routed execution requires a validated route')
+        selected = route.get('selected_skills')
+        if (not isinstance(selected, list) or any(s not in CHECKS for s in selected)
+                or len(selected) != len(set(selected))):
+            raise ValueError('Invalid specialist selection')
         sections.append('ROUTE (questions, not findings):\n' + json.dumps(route))
-        sections.append('Answer the routed questions with the unified workflow. No separate '
-                        'video specialists run in this version. Preserve unresolved questions.')
-    return '\n\n'.join(sections + [DECISION])
+        sections.append('Execute only the selected specialist instructions below. Each specialist '
+                        'answers its assigned question and returns findings, not the final verdict. '
+                        'Do not change the route or run an unselected specialist.')
+        for name in CHECKS:
+            if name in selected:
+                sections.append(f'SPECIALIST {name}:\n' + _read_skill(SPECIALIST_FILES[name]))
+        sections.append('AGGREGATION OF SPECIALIST FINDINGS:\n' + aggregation_instructions())
+    elif route is not None:
+        raise ValueError('Only the routed condition accepts a route')
+    sections.append(DECISION)
+    if condition == 'routed':
+        sections.append('ROUTED FINDINGS CONTRACT:\n'
+                        'Add a "specialist" field to every item in findings, using its exact '
+                        'selected identifier. Return at least one compact finding for each '
+                        'selected specialist, including insufficient findings when needed. '
+                        'Do not attribute findings to unselected specialists. Aggregate these '
+                        'findings into the single top-level verdict; do not duplicate reports. '
+                        'In this JSON schema, claim is the material proposition being assessed, '
+                        'and status describes support or contradiction of that proposition, '
+                        'not whether a question was asked. State how an integrity finding '
+                        'affects the actual claim. '
+                        'If no specialist was selected, return an empty findings list and '
+                        'retain the unresolved uncertainty. The caller\'s JSON schema overrides '
+                        'the skill examples of text or task-category output.')
+    return '\n\n'.join(sections)
 
 
 def router_instructions(available_tools, max_tools):
@@ -92,8 +121,9 @@ valid with an unresolved question. Each selected check needs a specific question
 You receive no audio stream. Do not describe speech without a supplied transcript.
 If transcription is unavailable, leave spoken-content questions unresolved. A visual
 interval inspection cannot answer a spoken-content question.
-Do not decide the final verdict or create findings. A sequence question uses the
-unified workflow and an interval request; no new specialist is available.'''
+Do not decide the final verdict or create findings. A sequence question goes to
+Check_cross_modal_consistency with an interval request when visual inspection can
+help. The worker loads only selected specialists and then aggregates their findings.'''
 
 
 def input_text(record, observations=None, route=None):

@@ -1,8 +1,25 @@
 # Video misinformation code
 
-Run the baseline, refined unified skill, or an optional separate router followed
-by the unified skill. The unified condition is the default. Models remain fixed.
-New video specialists are deferred.
+Run the no-skill baseline, unified skill, or router with selected specialist
+instructions and final aggregation. The unified condition is the default. Models
+remain fixed. New video-specific specialists are deferred.
+
+The active bundle is `extraction/unified/skills_v2` by default. Set
+`--skill-version v2` explicitly for an experiment, or select `v1` for the previous
+skill text. The command-line argument overrides `MMMISINFO_SKILL_VERSION`.
+
+| Condition | Instructions sent to the verifier |
+|---|---|
+| `baseline` | Common task and JSON contract; no extracted skill |
+| `unified` | Common contract plus the complete `mm-unified` core |
+| `routed` | Common contract plus only selected textual/visual/cross-modal cores, then U5/U6 aggregation and stopping |
+
+Routed execution uses two model requests: router, then a verifier that runs all
+selected specialist instructions and aggregates their findings. It does not send
+the complete unified skill to the routed verifier. Each finding must identify its
+selected specialist; missing or unselected specialist findings are format errors.
+Only core skill text is loaded. Development examples and provenance records stay
+outside the API prompts.
 
 ## Setup
 
@@ -106,6 +123,9 @@ to select other models. Use `--max-new-samples 2` for an initial API check. Run 
 same command again to continue. Saved errors are terminal and count as incorrect.
 The runner refuses to mix changed inputs, media, code, skills, or model settings
 in an existing condition. Use a new output folder after a method change.
+Run configurations record the skill version and hashes for all five skills, so a
+specialist edit also prevents resuming an incompatible run. Saved responses include
+the exact router and verifier instructions for inspection.
 
 Routing can inspect one four-frame interval when raw video and duration are
 available. `--allow-search`, `--allow-asr`, and `--allow-ocr` explicitly expose

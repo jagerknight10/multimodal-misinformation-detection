@@ -26,17 +26,18 @@ for condition in baseline unified routed; do
   python -m mmmisinfo.video run \
     --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
     --sample-id fakevv-00516 --sample-id fakevv-00517 \
-    --output-dir "${VIDEO_RESULTS}_diagnostic_fixed" \
+    --output-dir "${VIDEO_RESULTS}_diagnostic_v2_no_tools" \
     --cache-dir "$VIDEO_CACHE" \
-    --condition "$condition" --rpm 2
+    --condition "$condition" --skill-version v2 --max-tools 0 --rpm 2
 done
 ```
 
 There are exactly two selected examples in each condition, so the final score has
 a denominator of two. Routing remains an optional comparison. All conditions use
-the same existing prepared media, ASR, and visible text; the routed condition can
-request extra frames. Use `--max-tools 0` and another output folder for a comparison
-that disables this extra inspection.
+the same existing prepared media, ASR, and visible text. Extra tools are disabled
+for this comparison. Routed execution loads only the selected v2 specialist cores
+plus aggregation, while unified execution loads the full unified core. To test
+additional frame inspection, remove `--max-tools 0` and use a new output folder.
 
 ## Check whether external evidence resolves the factual question
 
@@ -46,9 +47,9 @@ Set a real `SERPER_API_KEY` in the existing private environment file, then run:
 python -m mmmisinfo.video run \
   --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
   --sample-id fakevv-00516 --sample-id fakevv-00517 \
-  --output-dir "${VIDEO_RESULTS}_diagnostic_fixed_search" \
+  --output-dir "${VIDEO_RESULTS}_diagnostic_v2_search" \
   --cache-dir "$VIDEO_CACHE" \
-  --condition unified --with-search --rpm 2
+  --condition unified --skill-version v2 --with-search --rpm 2
 ```
 
 This performs one cached search query per claim without a routing model. It is a

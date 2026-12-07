@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -147,12 +148,21 @@ class VideoTests(unittest.TestCase):
             parse_decision(json.dumps(result), {'frame1'})
 
     def test_runner_executes_separate_route_and_decision_then_resumes(self):
-        client = FakeClient([route(), decision()])
-        options = dict(model=client.model, client=client, rpm=10000000, condition='routed')
+        reply = decision()
+        reply['findings'][0]['specialist'] = 'Check_cross_modal_consistency'
+        client = FakeClient([route(), reply])
+        options = dict(model=client.model, client=client, rpm=10000000, condition='routed', skill_version='v2')
         result = run([self.record], self.root / 'run', **options)
         self.assertEqual(result['accuracy'], 1)
         self.assertEqual(len(client.calls), 2)
         self.assertNotIn('expected_verdict', client.calls[0]['prompt'])
+        self.assertIn('## C1.', client.calls[1]['instructions'])
+        self.assertIn('## U5.', client.calls[1]['instructions'])
+        self.assertNotIn('## U1.', client.calls[1]['instructions'])
+        self.assertNotIn('## T1.', client.calls[1]['instructions'])
+        saved = json.loads((self.root / 'run' / 'routed.jsonl').read_text())
+        self.assertEqual(saved['decision']['findings'][0]['specialist'], 'Check_cross_modal_consistency')
+        self.assertEqual(saved['verifier_instructions'], client.calls[1]['instructions'])
         run([self.record], self.root / 'run', **options)
         self.assertEqual(len(client.calls), 2)
         with self.assertRaisesRegex(ValueError, 'changed'):
@@ -160,6 +170,48 @@ class VideoTests(unittest.TestCase):
         Path(self.record['frames'][0]['path']).write_bytes(b'changed frame')
         with self.assertRaisesRegex(ValueError, 'changed'):
             run([self.record], self.root / 'run', **options)
+
+    def test_explicit_version_is_pinned_and_restores_the_environment(self):
+        client = FakeClient([decision()])
+        with patch.dict(os.environ, {'MMMISINFO_SKILL_VERSION': 'v1'}):
+            run([self.record], self.root / 'run', model=client.model, client=client,
+                skill_version='v2', rpm=10000000)
+            self.assertEqual(os.environ['MMMISINFO_SKILL_VERSION'], 'v1')
+        config = json.loads((self.root / 'run' / 'unified_config.json').read_text())
+        self.assertEqual(config['skill_version'], 'v2')
+        self.assertTrue(all('skills_v2' in p for p in config['skill_files'].values()))
+        self.assertIn('## U4.', client.calls[0]['instructions'])
+        self.assertIn('textual', config['skills'])
+        self.assertIn('visual', config['skills'])
+        self.assertIn('cross_modal', config['skills'])
+
+    def test_changing_a_specialist_invalidates_resume(self):
+        from ..benchmark.prompts import _read_skill
+        client = FakeClient([decision()])
+        options = dict(model=client.model, client=client, skill_version='v2', rpm=10000000)
+        run([self.record], self.root / 'run', **options)
+        def changed(name):
+            return _read_skill(name) + ('\nChanged visual routine.' if name == 'visual' else '')
+        with patch('mmmisinfo.video.runner._read_skill', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                run([self.record], self.root / 'run', **options)
+
+    def test_routed_findings_cover_selected_specialists_only(self):
+        reply = decision()
+        reply['findings'][0]['specialist'] = 'Check_textual_factuality'
+        parsed = parse_decision(json.dumps(reply), {'frame1'}, ['Check_textual_factuality'])
+        self.assertEqual(parsed['verdict'], 'fake')
+        with self.assertRaisesRegex(ValueError, 'unselected'):
+            parse_decision(json.dumps(reply), {'frame1'}, ['Check_visual_manipulation'])
+        with self.assertRaisesRegex(ValueError, 'Every selected'):
+            parse_decision(json.dumps(reply), {'frame1'},
+                           ['Check_textual_factuality', 'Check_visual_manipulation'])
+
+    def test_empty_route_has_no_invented_specialist_findings(self):
+        reply = decision()
+        reply.update(findings=[], evidence_sufficiency='insufficient', uncertainty='No check can resolve this claim.')
+        parsed = parse_decision(json.dumps(reply), {'frame1'}, [])
+        self.assertTrue(parsed['forced_choice'])
 
     def test_failure_is_saved_and_not_repeated(self):
         client = FakeClient([RuntimeError('test failure')])

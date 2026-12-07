@@ -17,4 +17,6 @@ namespaces = false
 extraction = [
   "unified/artifacts/final_unified_skill.md",
   "unified/artifacts/specialists/*/SKILL.md",
+  "unified/skills_v2/mm-*/SKILL.md",
+  "unified/skills_v2/mm-*/references/*.md",
 ]

@@ -4,6 +4,10 @@ This directory contains the offline, AWM-style extraction prototype for
 TRUST-Instruct. Dataset inspection and persistence are local; model induction
 operates on grouped, bounded batches rather than one API call per row.
 
+The [v2 runtime skills](skills_v2/README.md) consolidate the saved procedures into
+five bounded skills with source references. They are the default runtime version;
+the induction records below remain available for audit and recovery.
+
 Run offline tests from the repository root:
 
 ```bash

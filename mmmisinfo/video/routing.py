@@ -77,7 +77,7 @@ def validate_route(raw, available_tools, record, max_tools=3):
             'unresolved_questions': unresolved, 'tool_requests': requests}
 
 
-def parse_decision(raw, references):
+def parse_decision(raw, references, selected_skills=None):
     decision = json_object(raw)
     if decision.get('verdict') not in ('real', 'fake'):
         raise ValueError('Decision must be real or fake')
@@ -108,6 +108,10 @@ def parse_decision(raw, references):
             raise ValueError('Finding needs an observation channel')
         if isinstance(references, dict) and any(channel not in references[ref] for ref in refs):
             raise ValueError('Evidence reference does not provide the claimed channel')
+        if selected_skills is not None and finding.get('specialist') not in selected_skills:
+            raise ValueError('Finding is attributed to an unselected specialist')
+    if selected_skills is not None and {f.get('specialist') for f in findings} != set(selected_skills):
+        raise ValueError('Every selected specialist must return a finding')
     decisive_status = 'contradicts' if decision['verdict'] == 'fake' else 'supports'
     decisive = any(f['status'] == decisive_status for f in findings)
     if decision['evidence_sufficiency'] == 'sufficient' and not decisive:

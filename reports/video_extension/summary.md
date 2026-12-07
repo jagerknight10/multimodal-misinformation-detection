@@ -29,8 +29,8 @@ selecting a subset. Preserve all official rows for the released-set score.
 1. Load the claim and media. Keep the dataset decision outside the model input.
 2. Use the released frames, or sample raw video with recorded times. Optionally
    transcribe speech and read visible text once, with cached results.
-3. Compare a simple baseline, the refined unified workflow, and a separate router
-   followed by that unified workflow on the same prepared inputs.
+3. Compare a no-skill baseline, the v2 unified workflow, and a separate router
+   followed by selected v2 specialists and aggregation on the same prepared inputs.
 4. Let the router request an interval inspection, text reading, transcription, or
    search when the corresponding tool is enabled. Each request needs a question.
 5. Report accuracy, fake precision/recall/F1, macro-F1, completion, errors, and raw
@@ -39,8 +39,9 @@ selecting a subset. Preserve all official rows for the released-set score.
 The refined skills remove the automatic true/false fallback, unstated claims,
 repeated rules, and benchmark categories from the reusable workflow. Missing
 context remains unresolved. Speech and subtitles do not independently verify
-what they repeat. The existing image specialists were shortened for consistency;
-this video version runs the unified workflow rather than separate specialists.
+what they repeat. V2 supplies the unified, router, and existing textual, visual,
+and cross-modal routines. Routed execution includes only the selected specialist
+cores and the aggregation/stopping routines in one verifier request.
 
 The code supports ordered frames, cached ASR and text reading, question-based
 routing, bounded tool execution, and resumable evaluation. The gateway receives up to four ordered contact sheets to fit its image limit.
@@ -58,13 +59,14 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 56 offline tests pass after the diagnostic corrections. An earlier live
+The 70 offline tests pass after the v2 integration. An earlier live
 FakeVV check completed routing, interval inspection, and classification through
 SoCLaaS; that check preceded the corrections. The transcription endpoint also
 accepted a one-second WAV request. These checks verify operation, not performance.
 The corrected method must be rerun on the cluster samples before assessing accuracy.
 
-The unified condition is now the default. Fixed claim retrieval is available to
+V2 is now the default skill bundle, with an explicit `--skill-version` override.
+The unified condition is the default. Fixed claim retrieval is available to
 every condition, independently of routing. Unresolved binary predictions are
 explicit forced choices rather than verified conclusions. Progress scores exclude
 pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).

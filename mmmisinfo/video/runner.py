@@ -5,9 +5,9 @@ import re
 import time
 from pathlib import Path
 
-from ..benchmark.prompts import _read_skill
+from ..benchmark.prompts import _read_skill, _skill_path, _skill_version, use_skill_version
 from ..benchmark.runner import RateLimiter
-from ..benchmark.soclaas import SoCLaaSClient
+from ..benchmark.soclaas import SoCLaaSClient, load_env_file
 from .client import PacedClient
 from .data import digest, file_digest, model_input, read_rows
 from .prompts import instructions, input_text, router_instructions
@@ -96,7 +96,18 @@ def summarize(records, rows):
 def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_model=None,
         cache_root='data/video/cache', allow_search=False, allow_asr=False, allow_ocr=False,
         asr_model='whisper-large-v3', max_tools=3, rpm=2, max_tokens=1800,
-        max_new_samples=None, client=None, router_client=None, dry_run=False, with_search=False):
+        max_new_samples=None, client=None, router_client=None, dry_run=False, with_search=False,
+        skill_version=None):
+    load_env_file()
+    with use_skill_version(skill_version):
+        return _run(records, output_dir, condition, model, router_model, cache_root,
+                    allow_search, allow_asr, allow_ocr, asr_model, max_tools, rpm,
+                    max_tokens, max_new_samples, client, router_client, dry_run, with_search)
+
+
+def _run(records, output_dir, condition, model, router_model, cache_root,
+         allow_search, allow_asr, allow_ocr, asr_model, max_tools, rpm,
+         max_tokens, max_new_samples, client, router_client, dry_run, with_search):
     if condition not in ('baseline', 'unified', 'routed') or not 0 <= max_tools <= 6:
         raise ValueError('Invalid condition or tool budget')
     if rpm <= 0 or max_tokens < 1 or (max_new_samples is not None and max_new_samples < 1):
@@ -105,12 +116,18 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
     router_model = router_model or model
     # Include executable code and skill contents so resume cannot mix methods.
     code_paths = list(Path(__file__).parent.glob('*.py')) + [
+        Path(__file__).parents[1] / 'benchmark' / 'prompts.py',
         Path(__file__).parents[1] / 'benchmark' / 'soclaas.py',
         Path(__file__).parents[1] / 'retrieval' / 'serper.py']
     config = {'condition': condition, 'model': model, 'router_model': router_model,
               'manifest_hash': digest(records), 'media_hashes': media_hashes,
-              'skills': {name: digest(_read_skill(name)) for name in ('unified', 'router')},
-              'implementation': {path.name: file_digest(path) for path in code_paths},
+              'skill_version': _skill_version(),
+              'skills': {name: digest(_read_skill(name))
+                         for name in ('unified', 'router', 'textual', 'visual', 'cross_modal')},
+              'skill_files': {name: str(_skill_path(name))
+                             for name in ('unified', 'router', 'textual', 'visual', 'cross_modal')},
+              'implementation': {str(path.relative_to(Path(__file__).parents[1])): file_digest(path)
+                                 for path in code_paths},
               'allow_search': allow_search, 'allow_asr': allow_asr, 'allow_ocr': allow_ocr,
               'with_search': with_search,
               'asr_model': asr_model, 'max_tools': max_tools, 'max_tokens': max_tokens,
@@ -130,6 +147,7 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
     pending = [r for r in records if r['sample_id'] not in done]
     if dry_run:
         return {'examples': len(records), 'pending': len(pending), 'condition': condition,
+                'skill_version': _skill_version(),
                 'max_model_calls_per_sample': 2 + max_tools if condition == 'routed' else 1,
                 'fixed_search_queries_per_sample': 1 if with_search else 0,
                 'available_tools': sorted(set(t for r in records for t in available_tools(
@@ -149,6 +167,7 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
     for record in pending[:max_new_samples]:
         saved = {'sample_id': record['sample_id'], 'source_video_id': record['source_video_id'],
                  'expected_verdict': record['expected_verdict'], 'model': model,
+                 'skill_version': _skill_version(),
                  'condition': condition, 'input_hash': digest(model_input(record)),
                  'decision': {}, 'route': None, 'tool_observations': [],
                  'tool_traces': [], 'api_responses': {}, 'error': None}
@@ -168,8 +187,9 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
             if condition == 'routed':
                 tools = available_tools(record, allow_search, allow_asr, allow_ocr) if max_tools else []
                 saved['router_prompt'] = input_text(record, observations)
+                saved['router_instructions'] = router_instructions(tools, max_tools)
                 reply = router.chat_media(saved['router_prompt'], record['frames'],
-                                           router_instructions(tools, max_tools), max_tokens=max_tokens)
+                                           saved['router_instructions'], max_tokens=max_tokens)
                 saved['api_responses']['router'] = reply
                 route = validate_route(router.text_from_chat_response(reply), tools, record, max_tools)
                 saved['route'] = route
@@ -180,11 +200,14 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
             saved['extra_frames'] = extra
             frames = record['frames'] + extra
             saved['verifier_prompt'] = input_text(record, observations, route)
+            saved['verifier_instructions'] = instructions(condition, route)
             reply = base.chat_media(saved['verifier_prompt'], frames,
-                                     instructions(condition, route), max_tokens=max_tokens)
+                                     saved['verifier_instructions'], max_tokens=max_tokens)
             saved['api_responses']['verifier'] = reply
             saved['raw_response'] = base.text_from_chat_response(reply)
-            saved['decision'] = parse_decision(saved['raw_response'], references_for(record, observations, frames))
+            saved['decision'] = parse_decision(
+                saved['raw_response'], references_for(record, observations, frames),
+                selected_skills=route['selected_skills'] if condition == 'routed' else None)
         except Exception as exc:
             saved['error'] = f'{type(exc).__name__}: {exc}'[:1500]
         saved['runtime_seconds'] = round(time.monotonic() - started, 3)

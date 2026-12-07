@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -28,6 +30,55 @@ FALLBACK_SKILL_FILES = {
     "visual": ROOT / "extraction/unified/artifacts/specialists/visual/SKILL.md",
     "cross_modal": ROOT / "extraction/unified/artifacts/specialists/cross_modal/SKILL.md",
 }
+
+V2_SKILL_ROOT = ROOT / "extraction/unified/skills_v2"
+V2_SKILL_FILES = {
+    name: V2_SKILL_ROOT / folder / "SKILL.md"
+    for name, folder in {
+        "unified": "mm-unified", "evidence_adjudication": "mm-unified",
+        "router": "mm-router", "textual": "mm-textual",
+        "visual": "mm-visual", "cross_modal": "mm-cross-modal",
+    }.items()
+}
+
+
+def _skill_version():
+    version = os.environ.get("MMMISINFO_SKILL_VERSION", "v2")
+    if version not in {"v1", "v2"}:
+        raise ValueError("MMMISINFO_SKILL_VERSION must be v1 or v2")
+    return version
+
+
+@contextmanager
+def use_skill_version(version=None):
+    """Pin one bundle for a run and restore the caller's environment afterwards."""
+    selected = version if version is not None else _skill_version()
+    if selected not in {"v1", "v2"}:
+        raise ValueError("MMMISINFO_SKILL_VERSION must be v1 or v2")
+    previous = os.environ.get("MMMISINFO_SKILL_VERSION")
+    os.environ["MMMISINFO_SKILL_VERSION"] = selected
+    try:
+        yield selected
+    finally:
+        if previous is None:
+            os.environ.pop("MMMISINFO_SKILL_VERSION", None)
+        else:
+            os.environ["MMMISINFO_SKILL_VERSION"] = previous
+
+
+def aggregation_instructions():
+    """Use the selected bundle's aggregation, without its full verification workflow."""
+    if _skill_version() == "v2":
+        unified = _read_skill("unified")
+        if "## U5." not in unified:
+            raise ValueError("The v2 unified skill has no U5 aggregation routine")
+        return "## U5." + unified.split("## U5.", 1)[1]
+    return """Combine only the selected specialists' findings. Preserve which assertion
+each finding settles. Do not count repeated sources or specialist agreement as
+independent evidence. Require a specific material contradiction for an evidence-
+based rejection, and specific support for confirmation. Keep unresolved assertions
+explicit. Follow the caller's decision schema and do not apply an automatic verdict
+when evidence is absent. Return a concise decision and stop."""
 
 
 BASELINE_INSTRUCTIONS = """You are evaluating a multimodal misinformation benchmark.
@@ -73,9 +124,7 @@ def user_prompt(record):
 
 
 def _read_skill(name):
-    path = CANONICAL_SKILL_FILES[name]
-    if not path.exists() and name in FALLBACK_SKILL_FILES:
-        path = FALLBACK_SKILL_FILES[name]
+    path = _skill_path(name)
     text = path.read_text(encoding="utf-8")
     if text.startswith("---\n"):
         text = text.split("---\n", 2)[-1].lstrip()
@@ -83,6 +132,8 @@ def _read_skill(name):
 
 
 def _skill_path(name):
+    if _skill_version() == "v2":
+        return V2_SKILL_FILES[name]
     path = CANONICAL_SKILL_FILES[name]
     if not path.exists() and name in FALLBACK_SKILL_FILES:
         path = FALLBACK_SKILL_FILES[name]
@@ -91,7 +142,7 @@ def _skill_path(name):
 
 def _benchmark_evidence_rules():
     path = CANONICAL_SKILL_FILES["evidence_adjudication"]
-    if not path.exists():
+    if _skill_version() == "v2" or not path.exists():
         return """## Evidence adjudication
 Use only the fixed evidence supplied by the runner. Assess each source by what it establishes, rather than by its retrieval channel.
 Keep claim truth separate from media origin. Filter irrelevant items before
@@ -149,6 +200,8 @@ def skill_instructions():
 
 
 def routed_skill_instructions():
+    if _skill_version() == "v2":
+        return _v2_execution_instructions()
     specialist_files = {
         "Check_textual_factuality": "textual",
         "Check_visual_manipulation": "visual",
@@ -246,6 +299,8 @@ question; do not invent a check or a tool result. Keep the JSON concise.""",
 
 def routed_executor_instructions(selected_skills, router_result, router_model):
     """Build a worker prompt that includes only the skills selected by another model."""
+    if _skill_version() == "v2":
+        return _v2_execution_instructions(selected_skills, router_result, router_model)
     specialist_files = {
         "Check_textual_factuality": "textual",
         "Check_visual_manipulation": "visual",
@@ -293,6 +348,35 @@ Judgement: Real|Fake
 Class: real|textual_veracity_distortion|visual_veracity_distortion|cross_modal_consistency_distortion
 Reason: one to three short sentences naming the decisive evidence or visible cue
 Uncertainty: one short sentence, or none""")
+    return "\n\n".join(sections)
+
+
+def _v2_execution_instructions(selected_skills=None, router_result=None, router_model=None):
+    """Load selected expert cores and the unified aggregation routine, not references."""
+    expert_files = dict(zip(SPECIALIST_SKILLS, ("textual", "visual", "cross_modal")))
+    if selected_skills is None:
+        sections = ["ROUTING WORKFLOW:\n" + _read_skill("router")]
+        selected = SPECIALIST_SKILLS
+    else:
+        sections = [f"ROUTE FROM {router_model}:\n" + json.dumps(router_result, ensure_ascii=False),
+                    "Execute only the passed experts. Preserve unresolved questions; "
+                    "do not treat the route as evidence or change it."]
+        selected = [name for name in SPECIALIST_SKILLS if name in selected_skills]
+    for name in selected:
+        sections.append(f"EXPERT {name}:\n" + _read_skill(expert_files[name]))
+    sections.append(aggregation_instructions())
+    sections.append("""EVALUATION OUTPUT CONTRACT:
+Use only the supplied media and fixed evidence; no retrieval tools are available.
+Run the applicable routines once, combine their findings, then finish. Return only
+these five fields, with no processing trace. Keep the whole answer within 150 words.
+Complete the checks and final decision in this same response; do not stop at a plan.
+Selected skills: <comma-separated exact identifiers, or none>
+Judgement: Real|Fake
+Class: real|textual_veracity_distortion|visual_veracity_distortion|cross_modal_consistency_distortion
+Reason: one to three sentences naming the decisive assertion and observation/source
+Uncertainty: one unresolved point, or none
+Replace alternatives with one allowed value. An unresolved binary choice must keep
+its uncertainty; missing evidence alone determines neither label.""")
     return "\n\n".join(sections)
 
 

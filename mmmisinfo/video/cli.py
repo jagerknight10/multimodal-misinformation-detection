@@ -54,6 +54,8 @@ def parser():
     evaluate.add_argument('--manifest', type=Path, required=True)
     evaluate.add_argument('--output-dir', type=Path, required=True)
     evaluate.add_argument('--condition', choices=['baseline', 'unified', 'routed'], default='unified')
+    evaluate.add_argument('--skill-version', choices=['v1', 'v2'],
+                          help='Skill bundle; defaults to MMMISINFO_SKILL_VERSION or v2')
     evaluate.add_argument('--sample-id', action='append', help='Run these exact IDs; repeat for several samples')
     evaluate.add_argument('--with-search', action='store_true', help='Retrieve one fixed claim query before any condition')
     evaluate.add_argument('--model', default='qwen3-vl:32b')
@@ -167,5 +169,5 @@ def main(argv=None):
                      args.router_model, args.cache_dir, args.allow_search, args.allow_asr,
                      args.allow_ocr, args.asr_model, args.max_tools, args.rpm,
                      args.max_output_tokens, args.max_new_samples, dry_run=args.dry_run,
-                     with_search=args.with_search)
+                     with_search=args.with_search, skill_version=args.skill_version)
         print(json.dumps(result, indent=2))

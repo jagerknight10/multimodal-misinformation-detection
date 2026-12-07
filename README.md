@@ -15,15 +15,22 @@ is used in the video pipeline.
 
 ## Skills
 
+The [v2 skill bundle](extraction/unified/skills_v2/README.md) restores named
+verification routines, conditional branches, worked trace references, and
+provenance. It is the default runtime bundle. Video commands can select it
+explicitly with `--skill-version v2`; the previous skills remain available with
+`--skill-version v1` or `MMMISINFO_SKILL_VERSION=v1`. Use a new result directory.
+
 The original workflow induction used TRUST-Instruct only. Its code, working files,
 and provenance artifacts are under [extraction/unified](extraction/unified/README.md).
 The final unified workflow and existing router/specialists have since been refined
 using completed MMFakeBench and M4FC experiments. These runtime refinements are
 separate from the original dataset-only induction.
 
-The video runner uses the refined unified workflow after a separate routing step.
-New video specialists are deferred. The runtime prompts do not use a fixed true or
-false fallback when evidence is missing.
+The video runner supports no-skill baseline, unified, and routed-specialist
+conditions. The routed worker receives only selected specialist cores plus the
+aggregation routines. New video-specific specialists are deferred. The runtime
+prompts do not use a fixed true or false fallback when evidence is missing.
 
 ## Checks
 
