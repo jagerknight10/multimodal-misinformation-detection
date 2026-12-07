@@ -21,3 +21,5 @@ Offline checks:
 ```bash
 python3 -m unittest mmmisinfo.benchmark.test_pipeline mmmisinfo.retrieval.test_serper -v
 ```
+
+Video processing and fixed-model evaluation: [video/README.md](video/README.md).

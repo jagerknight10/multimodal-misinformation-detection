@@ -7,5 +7,12 @@ scripts/mmfakebench_pipeline/__pycache__/
 *.jsonl
 data/MMFakeBench_val/
 data/evidence/
+data/M4FC/images/
+data/M4FC/evidence/
+data/video/
 *.zip
 *.json
+build/
+dist/
+*.egg-info/
+.venv/

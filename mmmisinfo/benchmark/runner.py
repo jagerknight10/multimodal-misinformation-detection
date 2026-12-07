@@ -107,7 +107,8 @@ def write_manifest(records, path):
 
 def run_condition(records, condition, image_root, output, status, rpm=10,
                   concurrency=1, max_output_tokens=1200, temperature=0.0,
-                  timeout=240, max_retries=1, insecure_tls=False, client=None):
+                  timeout=240, max_retries=1, insecure_tls=False, client=None,
+                  reasoning_effort=None):
     condition = "unified" if condition == "skill" else condition
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +150,11 @@ def run_condition(records, condition, image_root, output, status, rpm=10,
                 and row["max_output_tokens"] != max_output_tokens):
             raise ValueError(
                 f"Cannot resume {output}: output-token limit differs for sample {sample_id}")
+        saved_effort = row.get("reasoning_effort", "provider_default")
+        current_effort = reasoning_effort or "provider_default"
+        if saved_effort != current_effort:
+            raise ValueError(
+                f"Cannot resume {output}: reasoning effort differs for sample {sample_id}")
     pending = [row for row in records if row["sample_id"] not in prior]
     terminal_failures = sum(
         row.get("error") == "unparsed_prediction" for row in prior.values()
@@ -190,6 +196,7 @@ def run_condition(records, condition, image_root, output, status, rpm=10,
             "skill_bundle_hash": prompts["skill_bundle_hash"],
             "temperature": temperature,
             "max_output_tokens": max_output_tokens,
+            "reasoning_effort": reasoning_effort or "provider_default",
             "error": None,
         }
         if stop_event.is_set():
@@ -205,9 +212,15 @@ def run_condition(records, condition, image_root, output, status, rpm=10,
             with write_lock:
                 api_call_count += 1
             status.update(current_sample=record["sample_id"], last_call_started_sgt=started_sgt)
+            request_options = {
+                "temperature": temperature,
+                "max_tokens": max_output_tokens,
+            }
+            if reasoning_effort is not None:
+                request_options["reasoning_effort"] = reasoning_effort
             response = client.chat_completions_with_evidence(
                 record["text"], str(image), evidence_block(record), instructions,
-                temperature, max_output_tokens)
+                **request_options)
             duration = round(time.monotonic() - started, 3)
             base.update({
                 "call_started_sgt": started_sgt,

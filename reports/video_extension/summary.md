@@ -1,0 +1,64 @@
+# Video misinformation extension
+
+The next experiment uses fixed models, the refined verification workflow, and
+bounded tools to classify video misinformation. It starts with FakeVV and then
+moves to FakeTT and FakeSV. Separate video specialists are a later step.
+
+## Dataset inputs
+
+| Dataset | What it provides | Use |
+|---|---|---|
+| FakeVV | English news videos with original or constructed misleading titles. The public test file has 2,000 examples from 997 source videos, eight frames per example, and dataset verdicts. Raw videos and a separate source-URL file are available. | First implementation and evaluation. |
+| FakeTT | 1,991 English TikTok videos across 286 events, with descriptions, verdicts, and metadata. Access requires an application. | Test transfer to social-media misinformation. |
+| FakeSV | Chinese short videos with titles, verdicts, comments, and publisher context. The binary cohort reported by Fact-R1 has 3,654 examples. A data-use agreement is required. | Test transfer across language and platform. |
+
+The released FakeVV test file supplies frames and conversation-form annotations.
+It does not supply timestamped speech transcripts, frame timestamps, external
+verification evidence, or entity explanations in its record fields. We obtain
+speech and timestamps from raw videos. The eight released frames retain their
+order, but their exact times remain unknown. A fake decision can concern a
+misleading title paired with genuine footage.
+
+The current FakeVV file contains 1,017 fake and 983 real decisions. Most source
+videos occur twice; three occur four times. Keep each source video together when
+selecting a subset. Preserve all official rows for the released-set score.
+
+## Workflow and experiment
+
+1. Load the claim and media. Keep the dataset decision outside the model input.
+2. Use the released frames, or sample raw video with recorded times. Optionally
+   transcribe speech and read visible text once, with cached results.
+3. Compare a simple baseline, the refined unified workflow, and a separate router
+   followed by that unified workflow on the same prepared inputs.
+4. Let the router request an interval inspection, text reading, transcription, or
+   search when the corresponding tool is enabled. Each request needs a question.
+5. Report accuracy, fake precision/recall/F1, macro-F1, completion, errors, and raw
+   responses. Compare with paper scores only after confirming the test cohort.
+
+The refined skills remove the automatic true/false fallback, unstated claims,
+repeated rules, and benchmark categories from the reusable workflow. Missing
+context remains unresolved. Speech and subtitles do not independently verify
+what they repeat. The existing image specialists were shortened for consistency;
+this video version runs the unified workflow rather than separate specialists.
+
+The code supports ordered frames, cached ASR and text reading, question-based
+routing, bounded tool execution, and resumable evaluation. The gateway receives up to four ordered contact sheets to fit its image limit.
+Search returns snippets; it does not yet read full pages or run reverse-image search. ASR requires ffmpeg.
+Native video API requests and new video specialists remain later work.
+
+See [the command guide](../../mmmisinfo/video/README.md).
+
+Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
+[FactGuard](https://arxiv.org/html/2602.22963v1),
+[FakeVV files](https://github.com/zfr00/Fact-R1/tree/main/data_config),
+[FakeVV videos](https://huggingface.co/datasets/fanrui00/FakeVV_testset_video),
+[FakeTT](https://github.com/ICTMCG/FakingRecipe),
+[FakeSV](https://github.com/ICTMCG/FakeSV).
+
+## Validation
+
+The 42 offline tests pass, and the four existing specialist/router skill files
+pass the skill validator. A live FakeVV check completed routing, interval frame
+inspection, and final classification through SoCLaaS. The transcription endpoint
+also accepted a one-second WAV request. These checks verify operation, not dataset
+performance. Full audio extraction still requires ffmpeg on this machine.

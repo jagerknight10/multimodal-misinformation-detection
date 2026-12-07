@@ -2,10 +2,9 @@
 
 import argparse
 import getpass
-import os
 from pathlib import Path
 
-from .serper import SerperError, cached_search
+from .serper import SerperError, cached_search, load_serper_api_key
 
 
 def main() -> None:
@@ -20,7 +19,7 @@ def main() -> None:
     except SerperError as exc:
         if "SERPER_API_KEY is required" not in str(exc):
             raise SystemExit(str(exc)) from exc
-        key = os.environ.get("SERPER_API_KEY") or getpass.getpass("Serper API key: ")
+        key = load_serper_api_key() or getpass.getpass("Serper API key: ")
         try:
             result, cache_path, hit = cached_search(args.query, args.endpoint, args.cache_dir, key)
         except SerperError as retry_exc:

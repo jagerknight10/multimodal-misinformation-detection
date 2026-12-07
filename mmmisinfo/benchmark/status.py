@@ -15,6 +15,7 @@ class StatusWriter:
         self.interval = interval
         self.state = {"phase": "starting"}
         self.lock = Lock()
+        self.write_lock = Lock()
         self.stop_event = Event()
         self.thread = None
 
@@ -29,6 +30,10 @@ class StatusWriter:
         self._write(snapshot)
 
     def _write(self, state):
+        with self.write_lock:
+            self._write_atomic(state)
+
+    def _write_atomic(self, state):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lines = [
             "# MMFakeBench run status", "",

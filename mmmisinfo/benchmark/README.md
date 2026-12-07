@@ -1,5 +1,67 @@
 # MMFakeBench three-condition evaluation
 
+## Serper evidence: 9B versus 32B skill comparison
+
+### Ten-case routed-skill ablation
+
+Prepare five routed improvements and five routed regressions, then run two
+counterfactual conditions on Qwen3-VL-32B:
+
+```bash
+PYTHONPATH=. python3 -m mmmisinfo.benchmark.ablation_study --phase prepare
+PYTHONPATH=. python3 -m mmmisinfo.benchmark.ablation_study --phase all
+```
+
+The two new conditions remove retrieved evidence or bypass routing with a
+forced minimal specialist route. The run makes 20 resumable calls and stores
+the complete responses in `results/serper_skill_scaling/ablation_10/`.
+
+Once `data/evidence/serper_full/evidence.jsonl` contains all 1,000 rows, run
+these commands **from the repository root**, sequentially. Each model runs
+baseline, unified, and routed prompts on the same frozen Serper evidence.
+The four-sample smoke phase is reused by the full run, not repeated.
+
+```bash
+python3 -u -m mmmisinfo.benchmark.serper_experiment --model qwen3.5:9b --phase all
+python3 -u -m mmmisinfo.benchmark.serper_experiment --model qwen3-vl:32b --phase all
+python3 -m mmmisinfo.benchmark.serper_compare
+```
+
+Rerun the interrupted model command unchanged to resume. Output and live status
+are under `results/serper_skill_scaling/{qwen3_5_9b,qwen3_vl_32b}/`.
+Each condition JSONL retains the raw model/API response, parsed labels, timing,
+usage, and errors. Unparseable model outputs count as separate format failures;
+they are not silently retried. The comparison reports each model's skill gain
+against its own baseline on matched rows, plus the difference in skill gain
+between models. Because these checkpoints differ in more than parameter count,
+this comparison cannot isolate a causal scaling effect.
+
+Generate the complete offline analysis and figures after all six runs finish:
+
+```bash
+python3 -m mmmisinfo.benchmark.analyze_serper_scaling
+```
+
+The report, machine-readable metrics, audited qualitative cases, and PNG/SVG
+figures are written to `results/serper_skill_scaling/analysis/`.
+
+## Balanced pilot for another model family
+
+Run a resumable 120-sample pilot with 30 Real, 30 textual, 30 visual, and 30
+cross-modal examples. The four-sample smoke rows are reused in the full pilot,
+so the three conditions require 360 calls in total rather than 372.
+
+```bash
+python3 -u -m mmmisinfo.benchmark.serper_model_pilot \
+  --model gemma4:26b --run-name gemma4_26b_balanced120 \
+  --phase all --sample-count 120 \
+  --rpm 3 --concurrency 1
+```
+
+Outputs and live status are stored under
+`results/serper_model_pilots/gemma4_26b_balanced120/`. Rerun the same command
+to resume.
+
 This pipeline evaluates the same vision-language model under three conditions:
 
 1. `baseline`: image + caption + fixed TRUST-VL evidence.
@@ -7,9 +69,27 @@ This pipeline evaluates the same vision-language model under three conditions:
 3. `routed`: the same inputs + one internal router and three specialist workflows.
 
 The routed condition remains one API request per sample. Its system instructions
-contain the router plus `Check_textual_factuality`, `Check_visual_manipulation`, and
-`Check_cross_modal_consistency`; the model selects and executes the relevant workflow(s)
-inside that response. It reports the selection in `Selected skills:` for later audit.
+contain the router and the three specialists. Within the response, the model states
+which checks it selected, reports a finding for each, and applies the aggregation and
+cross-modal tie-break rules. It reports the route in `Selected skills:` for audit.
+
+### Routing refinement diagnostics
+
+The first routing revision retested 24 earlier Qwen3-VL-32B cross-modal errors, with
+eight samples each whose ground-truth class was Real, textual, or visual. Its inputs
+and raw outputs are stored in
+`results/serper_skill_scaling/routing_refinement_24/`.
+
+Revision 2 uses the same cases and frozen evidence. It compares its outputs with
+revision 1, baseline, and the original routed run. Run or resume it with:
+
+```bash
+python3 -u -m mmmisinfo.benchmark.routing_diagnostic --phase all
+```
+
+The default output folder is
+`results/serper_skill_scaling/routing_refinement_24_v2/`. This selected error subset
+is for diagnosis and does not estimate performance on the full benchmark.
 
 There are no live web-search calls during evaluation. The released
 [TRUST-VL evidence manifest](https://github.com/YanZehong/TRUST-VL/blob/main/data/eval/MMFakeBench_1000.jsonl)

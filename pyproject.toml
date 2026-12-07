@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmmisinfo"
+version = "0.1.0"
+description = "Multimodal misinformation verification with fixed models and tools"
+requires-python = ">=3.10"
+dependencies = ["certifi", "opencv-python-headless", "Pillow", "tzdata"]
+
+[tool.setuptools.packages.find]
+include = ["mmmisinfo*", "extraction"]
+namespaces = false
+
+[tool.setuptools.package-data]
+extraction = [
+  "unified/artifacts/final_unified_skill.md",
+  "unified/artifacts/specialists/*/SKILL.md",
+]

@@ -1,0 +1,4 @@
+certifi
+opencv-python-headless
+Pillow
+tzdata
