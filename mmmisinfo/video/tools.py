@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from ..retrieval.serper import cached_search, load_serper_api_key
-from .data import digest, file_digest
+from .data import digest, file_digest, write_json
 from .media import sample_frames, transcribe_video
 
 OCR_INSTRUCTIONS = '''Read the supplied frames. Transcribe visible text without using any
@@ -28,7 +28,7 @@ def read_text(client, frames, cache_root):
         raise ValueError('Text reading returned no content')
     result = {'reference': 'ocr1', 'text': text, 'model': client.model,
               'api_response': reply}
-    path.write_text(json.dumps(result, ensure_ascii=False))
+    write_json(path, result)
     return result
 
 
@@ -45,6 +45,16 @@ def available_tools(record, allow_search=False, allow_asr=False, allow_ocr=False
     return tools
 
 
+def search_evidence(query, cache_root, reference):
+    result, path, hit = cached_search(query, 'search', Path(cache_root) / 'search', load_serper_api_key())
+    observation = {'reference': reference, 'tool': 'search',
+                   'sources': [{'reference': f'{reference}-source{i}',
+                                **{key: item.get(key, '') for key in ('title', 'link', 'snippet', 'date')}}
+                               for i, item in enumerate(result['response'].get('organic', [])[:5], 1)],
+                   'scope': 'Search snippets; pages were not read.'}
+    return observation, {'cache_path': str(path), 'cache_hit': hit, 'result': result}
+
+
 def execute_tools(route, record, client, cache_root, asr_model):
     observations, extra_frames, traces = [], [], []
     for index, request in enumerate(route['tool_requests'], 1):
@@ -57,7 +67,7 @@ def execute_tools(route, record, client, cache_root, asr_model):
                                           start=request['start_seconds'], end=request['end_seconds'],
                                           prefix=reference + '-frame')
                 extra_frames.extend(frames)
-                observation['frames'] = [{k: f[k] for k in ('reference', 'time_seconds')} for f in frames]
+                observation['frames'] = frames
             elif name == 'transcribe_audio':
                 result = transcribe_video(record['video_path'], cache_root, client, asr_model)
                 observation.update({k: v for k, v in result.items() if k not in ('reference', 'api_response')})
@@ -67,15 +77,9 @@ def execute_tools(route, record, client, cache_root, asr_model):
                 observation['text'] = result['text']
                 traces.append({'request': request, 'result': result})
             elif name == 'search':
-                result, path, hit = cached_search(request['query'], 'search',
-                                                  Path(cache_root) / 'search', load_serper_api_key())
-                observation['sources'] = [
-                    {'reference': f'{reference}-source{i}',
-                     **{key: item.get(key, '') for key in ('title', 'link', 'snippet', 'date')}}
-                    for i, item in enumerate(result['response'].get('organic', [])[:5], 1)]
-                observation['scope'] = 'Search snippets; pages were not read.'
-                traces.append({'request': request, 'cache_path': str(path), 'cache_hit': hit,
-                               'result': result})
+                found, trace = search_evidence(request['query'], cache_root, reference)
+                observation.update(found)
+                traces.append({'request': request, **trace})
         except Exception as exc:
             observation['error'] = f'{type(exc).__name__}: {exc}'[:700]
             observation['scope'] = 'Tool failed; this result is not evidence.'

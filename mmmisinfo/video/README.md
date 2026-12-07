@@ -1,7 +1,8 @@
 # Video misinformation code
 
-Run the baseline, refined unified skill, or a separate router followed by the
-unified skill. Models remain fixed. New video specialists are deferred.
+Run the baseline, refined unified skill, or an optional separate router followed
+by the unified skill. The unified condition is the default. Models remain fixed.
+New video specialists are deferred.
 
 ## Setup
 
@@ -66,6 +67,9 @@ run. Released frame times remain unknown. Remove `--max-videos` when preparing t
 full released set. The import command writes an availability audit beside the
 manifest. It preserves duplicate official examples and never adds source URLs or
 assistant answers to the model input.
+Speech text embedded in a released prompt is kept as a separate transcript, with
+no invented timestamps. `prepare --transcribe` explicitly replaces it with our ASR
+output from the raw video. Use the same transcript source for every condition.
 
 To sample raw video with known frame times, add `--sample-video --frames 8` to
 `prepare`. Add `--transcribe` for cached speech text or `--read-text` for cached
@@ -112,10 +116,30 @@ supplied. Tool failures are recorded as unavailable evidence. A finding must cit
 that provides its stated channel: frames cannot be cited as observed speech. Search results are
 cached snippets, not full-page or reverse-image verification.
 
+`--with-search` retrieves one fixed query from the literal claim before any
+condition. It works without a router and requires `SERPER_API_KEY` on a cache
+miss. This differs from `--allow-search`, which lets the router formulate queries.
+Keep these experiments in separate output folders.
+
 Every condition saves its configuration, full API responses, tool requests and
-observations, final decision, timing, and summary. Summary accuracy and F1 use all
-manifest examples. Pending and invalid decisions count as incorrect, with coverage
-reported separately. This means an incomplete run is not a final score.
+observations, final decision, timing, and summary. Progress accuracy and F1 use
+completed examples only; saved errors count as incorrect and pending examples are
+excluded. `full_manifest_accuracy` retains the full-manifest denominator. `complete`
+indicates whether every selected example has a saved result.
+
+Every parsed decision records `verification_status` and `forced_choice`. A binary
+prediction with insufficient evidence remains `unresolved`; it is still scored
+against the dataset decision. A sufficient fake decision needs a contradiction
+finding, while a sufficient real decision needs a support finding. These checks
+validate the stated evidence contract, not the truth of each model observation.
+API/format failures and tool failures are reported separately. The exact text
+inputs and additional inspection-frame paths are saved for review.
+
+Use repeated `--sample-id` options to run exact diagnostic examples. For prepared
+inputs affected by the earlier parser, `repair-inputs` repairs the claim without
+repeating transcription or frame extraction. It writes a new manifest and keeps
+the existing observations. Malformed old claims are rejected before inference.
+See [the diagnostic rerun commands](../../reports/video_extension/diagnostic_rerun.md).
 
 ## Offline checks
 

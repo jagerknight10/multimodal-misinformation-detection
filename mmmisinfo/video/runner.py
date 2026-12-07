@@ -1,6 +1,7 @@
 """Resumable baseline, unified, and routed video evaluation."""
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -11,20 +12,24 @@ from .client import PacedClient
 from .data import digest, file_digest, model_input, read_rows
 from .prompts import instructions, input_text, router_instructions
 from .routing import parse_decision, validate_route
-from .tools import available_tools, execute_tools
+from .tools import available_tools, execute_tools, search_evidence
 
 
 def references_for(record, observations, frames):
     refs = {frame['reference']: {'visual', 'on_screen_text'} for frame in frames}
     for name in ('transcript', 'ocr'):
-        if record.get(name):
+        if record.get(name) and record[name].get('text', '').strip():
             refs[record[name]['reference']] = {'speech'} if name == 'transcript' else {'on_screen_text'}
     refs.update({item['reference']: {'external'} for item in record.get('evidence', [])})
     for observation in observations:
         if not observation.get('error'):
             channels = {'inspect_clip': {'visual', 'on_screen_text'}, 'read_text': {'on_screen_text'},
                         'transcribe_audio': {'speech'}, 'search': {'external'}}
-            refs[observation['reference']] = channels[observation['tool']]
+            # A search response is a container, not a source. Empty searches and
+            # empty transcripts must never become citable evidence.
+            if observation['tool'] != 'search' and (observation.get('text', '').strip()
+                                                     or observation.get('frames')):
+                refs[observation['reference']] = channels[observation['tool']]
             refs.update({source['reference']: {'external'} for source in observation.get('sources', [])})
     return refs
 
@@ -41,6 +46,8 @@ def validate_records(records):
             raise ValueError('Expected decision must be real or fake')
         if not isinstance(record.get('claim'), str) or not record['claim'].strip():
             raise ValueError('Missing claim')
+        if re.search(r"['\"],\s*the news audio is\s*['\"]", record['claim'], re.IGNORECASE):
+            raise ValueError('Claim contains an embedded transcript; run repair-inputs before inference')
         if not 1 <= len(record['frames']) <= 64:
             raise ValueError('Each record needs 1 to 64 ordered frames')
         refs = [frame['reference'] for frame in record['frames']]
@@ -62,7 +69,7 @@ def validate_records(records):
 def summarize(records, rows):
     by_id = {row['sample_id']: row for row in rows}
     scored = [(r['expected_verdict'], by_id.get(r['sample_id'], {}).get('decision', {}).get('verdict'))
-              for r in records]
+              for r in records if r['sample_id'] in by_id]
     per_class = {}
     for value in ('real', 'fake'):
         tp = sum(expected == value and predicted == value for expected, predicted in scored)
@@ -72,18 +79,24 @@ def summarize(records, rows):
         recall = tp / (tp + fn) if tp + fn else 0.0
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         per_class[value] = {'precision': precision, 'recall': recall, 'f1': f1}
+    correct = sum(a == b for a, b in scored)
+    unresolved = sum(row.get('decision', {}).get('forced_choice', False) for row in by_id.values())
     return {'examples': len(records), 'completed': len(by_id), 'pending': len(records) - len(by_id),
+            'complete': len(by_id) == len(records), 'unresolved_decisions': unresolved,
             'errors': sum(bool(row.get('error')) for row in by_id.values()),
-            'accuracy': sum(a == b for a, b in scored) / len(records),
-            'macro_f1': sum(v['f1'] for v in per_class.values()) / 2,
+            'tool_errors': sum(bool(o.get('error')) for row in by_id.values()
+                               for o in row.get('tool_observations', [])),
+            'accuracy': correct / len(scored) if scored else None,
+            'macro_f1': sum(v['f1'] for v in per_class.values()) / 2 if scored else None,
+            'full_manifest_accuracy': correct / len(records) if records else None,
             'per_class': per_class,
-            'scoring': 'All manifest examples; missing and invalid decisions count as incorrect.'}
+            'scoring': 'Completed examples only; saved errors count as incorrect. Pending examples are excluded.'}
 
 
-def run(records, output_dir, condition='routed', model='qwen3-vl:32b', router_model=None,
+def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_model=None,
         cache_root='data/video/cache', allow_search=False, allow_asr=False, allow_ocr=False,
         asr_model='whisper-large-v3', max_tools=3, rpm=2, max_tokens=1800,
-        max_new_samples=None, client=None, router_client=None, dry_run=False):
+        max_new_samples=None, client=None, router_client=None, dry_run=False, with_search=False):
     if condition not in ('baseline', 'unified', 'routed') or not 0 <= max_tools <= 6:
         raise ValueError('Invalid condition or tool budget')
     if rpm <= 0 or max_tokens < 1 or (max_new_samples is not None and max_new_samples < 1):
@@ -99,6 +112,7 @@ def run(records, output_dir, condition='routed', model='qwen3-vl:32b', router_mo
               'skills': {name: digest(_read_skill(name)) for name in ('unified', 'router')},
               'implementation': {path.name: file_digest(path) for path in code_paths},
               'allow_search': allow_search, 'allow_asr': allow_asr, 'allow_ocr': allow_ocr,
+              'with_search': with_search,
               'asr_model': asr_model, 'max_tools': max_tools, 'max_tokens': max_tokens,
               'temperature': 0, 'rpm': rpm}
     root = Path(output_dir)
@@ -117,6 +131,7 @@ def run(records, output_dir, condition='routed', model='qwen3-vl:32b', router_mo
     if dry_run:
         return {'examples': len(records), 'pending': len(pending), 'condition': condition,
                 'max_model_calls_per_sample': 2 + max_tools if condition == 'routed' else 1,
+                'fixed_search_queries_per_sample': 1 if with_search else 0,
                 'available_tools': sorted(set(t for r in records for t in available_tools(
                     r, allow_search, allow_asr, allow_ocr)))}
     root.mkdir(parents=True, exist_ok=True)
@@ -140,17 +155,32 @@ def run(records, output_dir, condition='routed', model='qwen3-vl:32b', router_mo
         started = time.monotonic()
         try:
             route, observations, extra = None, [], []
+            if with_search:
+                try:
+                    observation, trace = search_evidence(record['claim'][:500], cache_root, 'fixed-search')
+                    observations.append(observation)
+                    saved['tool_traces'].append(trace)
+                except Exception as exc:
+                    observations.append({'reference': 'fixed-search', 'tool': 'search',
+                                         'error': f'{type(exc).__name__}: {exc}',
+                                         'scope': 'Search failed; no evidence was retrieved.'})
+            saved['tool_observations'] = observations
             if condition == 'routed':
-                tools = available_tools(record, allow_search, allow_asr, allow_ocr)
-                reply = router.chat_media(input_text(record), record['frames'],
+                tools = available_tools(record, allow_search, allow_asr, allow_ocr) if max_tools else []
+                saved['router_prompt'] = input_text(record, observations)
+                reply = router.chat_media(saved['router_prompt'], record['frames'],
                                            router_instructions(tools, max_tools), max_tokens=max_tokens)
                 saved['api_responses']['router'] = reply
                 route = validate_route(router.text_from_chat_response(reply), tools, record, max_tools)
                 saved['route'] = route
-                observations, extra, traces = execute_tools(route, record, base, cache_root, asr_model)
-                saved['tool_observations'], saved['tool_traces'] = observations, traces
+                acquired, extra, traces = execute_tools(route, record, base, cache_root, asr_model)
+                observations.extend(acquired)
+                saved['tool_traces'].extend(traces)
+            saved['tool_observations'] = observations
+            saved['extra_frames'] = extra
             frames = record['frames'] + extra
-            reply = base.chat_media(input_text(record, observations, route), frames,
+            saved['verifier_prompt'] = input_text(record, observations, route)
+            reply = base.chat_media(saved['verifier_prompt'], frames,
                                      instructions(condition, route), max_tokens=max_tokens)
             saved['api_responses']['verifier'] = reply
             saved['raw_response'] = base.text_from_chat_response(reply)
@@ -164,5 +194,6 @@ def run(records, output_dir, condition='routed', model='qwen3-vl:32b', router_mo
         result = summarize(records, prior)
         (root / f'{condition}_summary.json').write_text(json.dumps(result, indent=2))
         print(f"{condition}: {result['completed']}/{len(records)} {record['sample_id']} "
-              f"{saved['decision'].get('verdict') or saved['error']}", flush=True)
+              f"{saved['decision'].get('verdict') or saved['error']} "
+              f"{saved['decision'].get('verification_status', '')}", flush=True)
     return summarize(records, prior)

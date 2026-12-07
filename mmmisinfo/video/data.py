@@ -4,6 +4,7 @@ import hashlib
 import json
 import random
 import re
+import copy
 from collections import Counter
 from pathlib import Path
 
@@ -33,6 +34,14 @@ def write_rows(path, rows):
     temporary.replace(path)
 
 
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
+    temporary.replace(path)
+
+
 def inside(root, relative):
     root = Path(root).resolve()
     path = (root / relative).resolve()
@@ -51,8 +60,12 @@ def load_fakevv(annotations, frame_root, video_root=None):
         answers = [m['content'] for m in messages if m['role'] == 'assistant']
         if len(users) != 1 or len(answers) != 1:
             raise ValueError(f'Unexpected message structure at row {index}')
-        match = re.search(r"The news title is ['\"](.*)['\"],?\s*is this multimodal content manipulated\?",
-                          users[0], re.DOTALL | re.IGNORECASE)
+        match = re.search(
+            r"The news title is (['\"])(.*?)\1,?\s*(?=the news audio is|is this multimodal content manipulated\?)",
+            users[0], re.DOTALL | re.IGNORECASE)
+        speech = re.search(
+            r"the news audio is (['\"])(.*?)\1,?\s*is this multimodal content manipulated\?",
+            users[0], re.DOTALL | re.IGNORECASE)
         answer = re.fullmatch(r'\s*<answer>\s*(yes|no)\s*\.?\s*</answer>\s*',
                               answers[0], re.IGNORECASE)
         if not match or not answer:
@@ -65,12 +78,14 @@ def load_fakevv(annotations, frame_root, video_root=None):
             raise ValueError('Frames from different videos in one example')
         result.append({
             'sample_id': f'fakevv-{index:05d}', 'source_video_id': source,
-            'claim': match.group(1),
+            'claim': match.group(2),
             'expected_verdict': 'fake' if answer.group(1).lower() == 'yes' else 'real',
             'frames': [{'path': inside(frame_root, image), 'reference': f'frame{i+1}',
                         'time_seconds': None} for i, image in enumerate(images)],
             'video_path': inside(video_root, source + '.mp4') if video_root else None,
-            'transcript': None, 'ocr': None, 'evidence': [],
+            'transcript': ({'reference': 'audio1', 'text': speech.group(2),
+                            'segments': [], 'origin': 'dataset'} if speech else None),
+            'ocr': None, 'evidence': [],
         })
     return result
 
@@ -101,3 +116,27 @@ def model_input(record):
     """Whitelist public observations. Reference decisions and arbitrary metadata stay out."""
     return {key: record.get(key) for key in ('claim', 'frames', 'duration_seconds',
                                            'transcript', 'ocr', 'evidence')}
+
+
+def repair_inputs(records, annotations):
+    """Repair claim parsing while retaining the exact prepared media and observations."""
+    released = {row['sample_id']: row for row in load_fakevv(annotations, Path(annotations).parent)}
+    repaired = copy.deepcopy(records)
+    for row in repaired:
+        original = released.get(row['sample_id'])
+        if (not original or original['source_video_id'] != row['source_video_id']
+                or original['expected_verdict'] != row['expected_verdict']):
+            raise ValueError('Annotations do not match the existing diagnostic samples')
+        row['claim'] = original['claim']
+        if not row.get('transcript'):
+            row['transcript'] = original['transcript']
+    return repaired
+
+
+def select_samples(records, sample_ids):
+    if not sample_ids:
+        return records
+    by_id = {row['sample_id']: row for row in records}
+    if len(sample_ids) != len(set(sample_ids)) or any(s not in by_id for s in sample_ids):
+        raise ValueError('Sample IDs must be unique and present in the manifest')
+    return [by_id[sample_id] for sample_id in sample_ids]

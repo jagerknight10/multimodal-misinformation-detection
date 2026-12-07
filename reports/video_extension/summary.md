@@ -13,9 +13,10 @@ moves to FakeTT and FakeSV. Separate video specialists are a later step.
 | FakeSV | Chinese short videos with titles, verdicts, comments, and publisher context. The binary cohort reported by Fact-R1 has 3,654 examples. A data-use agreement is required. | Test transfer across language and platform. |
 
 The released FakeVV test file supplies frames and conversation-form annotations.
-It does not supply timestamped speech transcripts, frame timestamps, external
-verification evidence, or entity explanations in its record fields. We obtain
-speech and timestamps from raw videos. The eight released frames retain their
+Some prompts also contain speech text, which the loader separates from the title.
+This text has no segment timestamps. The file does not supply frame timestamps,
+external verification evidence, or entity explanations in its record fields.
+We can obtain new timestamped transcripts from raw videos. The eight released frames retain their
 order, but their exact times remain unknown. A fake decision can concern a
 misleading title paired with genuine footage.
 
@@ -57,8 +58,13 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 42 offline tests pass, and the four existing specialist/router skill files
-pass the skill validator. A live FakeVV check completed routing, interval frame
-inspection, and final classification through SoCLaaS. The transcription endpoint
-also accepted a one-second WAV request. These checks verify operation, not dataset
-performance. Full audio extraction still requires ffmpeg on this machine.
+The 56 offline tests pass after the diagnostic corrections. An earlier live
+FakeVV check completed routing, interval inspection, and classification through
+SoCLaaS; that check preceded the corrections. The transcription endpoint also
+accepted a one-second WAV request. These checks verify operation, not performance.
+The corrected method must be rerun on the cluster samples before assessing accuracy.
+
+The unified condition is now the default. Fixed claim retrieval is available to
+every condition, independently of routing. Unresolved binary predictions are
+explicit forced choices rather than verified conclusions. Progress scores exclude
+pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).

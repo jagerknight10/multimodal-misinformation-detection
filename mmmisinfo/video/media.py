@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .data import digest, file_digest
+from .data import digest, file_digest, write_json
 
 
 def inspect_video(path):
@@ -85,5 +85,5 @@ def transcribe_video(video_path, cache_root, client, model):
     result = {'reference': 'audio1', 'text': response['text'],
               'segments': response.get('segments', []), 'model': model,
               'api_response': response}
-    output.write_text(json.dumps(result, ensure_ascii=False))
+    write_json(output, result)
     return result

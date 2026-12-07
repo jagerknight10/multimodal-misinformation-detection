@@ -8,11 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ..benchmark.soclaas import SoCLaaSClient
-from .data import load_fakevv, model_input, select_sources
+from .data import load_fakevv, model_input, select_sources, repair_inputs, select_samples
 from .media import sample_frames
 from .prompts import input_text
 from .routing import parse_decision, validate_route
-from .runner import run, summarize
+from .runner import run, summarize, references_for
 from .tools import execute_tools
 
 
@@ -80,6 +80,20 @@ class VideoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_fakevv(path, self.root)
 
+    def test_import_separates_inline_speech_from_title(self):
+        prompt = ("The news title is 'Smith's announcement.', the news audio is "
+                  "'The prime minister wasn't there.', is this multimodal content manipulated?")
+        path = self.root / 'data.json'
+        path.write_text(json.dumps([{'messages': [
+            {'role': 'user', 'content': prompt},
+            {'role': 'assistant', 'content': '<answer>No.</answer>'}],
+            'images': ['./abc/frame.png']}]))
+        record = load_fakevv(path, self.root)[0]
+        self.assertEqual(record['claim'], "Smith's announcement.")
+        self.assertEqual(record['transcript']['text'], "The prime minister wasn't there.")
+        self.assertEqual(record['transcript']['segments'], [])
+        self.assertNotIn('news audio', record['claim'])
+
     def test_selection_keeps_each_source_together(self):
         records = [dict(self.record, sample_id=str(i), source_video_id=str(i // 2)) for i in range(10)]
         selected = select_sources(records, max_videos=2, seed=8)
@@ -109,6 +123,7 @@ class VideoTests(unittest.TestCase):
         for end in (3.0, float('nan'), -1):
             result = route()
             result['tool_requests'] = [{'tool': 'inspect_clip', 'question': 'Which action?',
+                                       'evidence_need': 'visual_detail', 'expected_observation': 'The stated action.',
                                        'start_seconds': 0, 'end_seconds': end}]
             with self.assertRaises(ValueError):
                 validate_route(json.dumps(result), ['inspect_clip'], self.record)
@@ -133,7 +148,7 @@ class VideoTests(unittest.TestCase):
 
     def test_runner_executes_separate_route_and_decision_then_resumes(self):
         client = FakeClient([route(), decision()])
-        options = dict(model=client.model, client=client, rpm=10000000)
+        options = dict(model=client.model, client=client, rpm=10000000, condition='routed')
         result = run([self.record], self.root / 'run', **options)
         self.assertEqual(result['accuracy'], 1)
         self.assertEqual(len(client.calls), 2)
@@ -161,11 +176,132 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(result['pending'], 1)
         self.assertFalse((self.root / 'run').exists())
 
-    def test_summary_counts_missing_examples_as_incorrect(self):
+    def test_summary_excludes_pending_examples_from_progress_accuracy(self):
         result = summarize([self.record, dict(self.record, sample_id='two')],
                            [{'sample_id': 'one', 'decision': decision(), 'error': None}])
-        self.assertEqual(result['accuracy'], 0.5)
+        self.assertEqual(result['accuracy'], 1.0)
+        self.assertEqual(result['full_manifest_accuracy'], 0.5)
         self.assertEqual(result['pending'], 1)
+
+    def test_two_of_ten_progress_does_not_report_ten_percent_accuracy(self):
+        records = [dict(self.record, sample_id=str(i), expected_verdict='real' if i % 2 else 'fake')
+                   for i in range(10)]
+        result = summarize(records, [{'sample_id': str(i), 'decision': decision(), 'error': None}
+                                     for i in range(2)])
+        self.assertEqual(result['accuracy'], 0.5)
+        self.assertEqual(result['full_manifest_accuracy'], 0.1)
+        self.assertEqual(result['pending'], 8)
+        self.assertFalse(result['complete'])
+
+    def test_no_completed_examples_has_no_progress_accuracy(self):
+        result = summarize([self.record], [])
+        self.assertIsNone(result['accuracy'])
+        self.assertIsNone(result['macro_f1'])
+
+    def test_insufficient_fake_is_explicitly_an_unresolved_forced_choice(self):
+        result = decision()
+        result['evidence_sufficiency'] = 'insufficient'
+        result['uncertainty'] = 'External evidence is unavailable.'
+        result['findings'][0]['status'] = 'insufficient'
+        parsed = parse_decision(json.dumps(result), {'frame1'})
+        self.assertEqual(parsed['verdict'], 'fake')
+        self.assertEqual(parsed['verification_status'], 'unresolved')
+        self.assertTrue(parsed['forced_choice'])
+
+    def test_sufficient_fake_needs_a_contradiction_not_merely_missing_support(self):
+        result = decision()
+        result['findings'][0]['status'] = 'insufficient'
+        with self.assertRaisesRegex(ValueError, 'supporting that decision'):
+            parse_decision(json.dumps(result), {'frame1'})
+
+    def test_evidence_based_decision_is_distinct_from_forced_choice(self):
+        parsed = parse_decision(json.dumps(decision()), {'frame1'})
+        self.assertEqual(parsed['verification_status'], 'evidence_based')
+        self.assertFalse(parsed['forced_choice'])
+
+    def test_external_fact_cannot_be_assigned_to_a_visual_interval_tool(self):
+        result = route()
+        result['tool_requests'] = [{'tool': 'inspect_clip', 'question': 'Was the airspace closed?',
+                                   'evidence_need': 'external_fact',
+                                   'expected_observation': 'An official closure notice.',
+                                   'start_seconds': 0, 'end_seconds': 1}]
+        with self.assertRaisesRegex(ValueError, 'evidence type'):
+            validate_route(json.dumps(result), ['inspect_clip'], self.record)
+
+    def test_valid_visual_request_is_accepted(self):
+        result = route()
+        result['tool_requests'] = [{'tool': 'inspect_clip', 'question': 'Which colour appears?',
+                                   'evidence_need': 'visual_detail', 'expected_observation': 'The object colour.',
+                                   'start_seconds': 0, 'end_seconds': 1}]
+        self.assertEqual(len(validate_route(json.dumps(result), ['inspect_clip'], self.record)['tool_requests']), 1)
+
+    def test_unified_default_makes_one_call_and_fixed_retrieval_does_not_need_router(self):
+        client = FakeClient([decision()])
+        observation = {'reference': 'fixed-search', 'tool': 'search', 'sources': [
+            {'reference': 'fixed-search-source1', 'snippet': 'Independent source.'}]}
+        with patch('mmmisinfo.video.runner.search_evidence', return_value=(observation, {'cache_hit': True})) as search:
+            result = run([self.record], self.root / 'run', model=client.model, client=client,
+                         rpm=10000000, with_search=True)
+        self.assertEqual(search.call_args.args[0], self.record['claim'])
+        self.assertEqual(len(client.calls), 1)
+        self.assertIn('Independent source.', client.calls[0]['prompt'])
+        self.assertEqual(result['accuracy'], 1.0)
+
+    def test_old_malformed_prepared_claim_is_rejected_before_model_access(self):
+        broken = dict(self.record, claim="A headline.', the news audio is 'speech")
+        with patch('mmmisinfo.video.runner.SoCLaaSClient', side_effect=AssertionError('No API')):
+            with self.assertRaisesRegex(ValueError, 'repair-inputs'):
+                run([broken], self.root / 'run')
+
+    def test_input_repair_keeps_prepared_frames_asr_and_ocr(self):
+        data = [{'messages': [
+            {'role': 'user', 'content': "The news title is 'Correct title.', the news audio is 'Old speech.', is this multimodal content manipulated?"},
+            {'role': 'assistant', 'content': '<answer>Yes.</answer>'}], 'images': ['./source/frame.png']}]
+        path = self.root / 'annotations.json'
+        path.write_text(json.dumps(data))
+        prepared = dict(self.record, sample_id='fakevv-00000', claim='Broken title plus audio',
+                        transcript={'reference': 'audio1', 'text': 'Our new ASR text'},
+                        ocr={'reference': 'ocr1', 'text': 'Our OCR text'})
+        repaired = repair_inputs([prepared], path)[0]
+        self.assertEqual(repaired['claim'], 'Correct title.')
+        for key in ('sample_id', 'source_video_id', 'expected_verdict', 'frames', 'transcript', 'ocr'):
+            self.assertEqual(repaired[key], prepared[key])
+        self.assertEqual(prepared['claim'], 'Broken title plus audio')
+        prepared['source_video_id'] = 'another_source'
+        with self.assertRaises(ValueError):
+            repair_inputs([prepared], path)
+
+    def test_exact_sample_selection_is_explicit_and_rejects_missing_ids(self):
+        records = [self.record, dict(self.record, sample_id='two')]
+        self.assertEqual([r['sample_id'] for r in select_samples(records, ['two', 'one'])], ['two', 'one'])
+        with self.assertRaises(ValueError):
+            select_samples(records, ['absent'])
+
+    def test_empty_search_and_empty_speech_are_not_citable_sources(self):
+        record = dict(self.record, transcript={'reference': 'audio1', 'text': ''})
+        refs = references_for(record, [{'reference': 'empty-search', 'tool': 'search', 'sources': []}], record['frames'])
+        self.assertNotIn('audio1', refs)
+        self.assertNotIn('empty-search', refs)
+
+    def test_repair_command_preserves_old_file_and_does_not_call_models(self):
+        from .cli import main
+        annotations = self.root / 'annotations.json'
+        annotations.write_text(json.dumps([{'messages': [
+            {'role': 'user', 'content': "The news title is 'Correct.', is this multimodal content manipulated?"},
+            {'role': 'assistant', 'content': '<answer>Yes.</answer>'}], 'images': ['./source/frame.png']}]))
+        record = dict(self.record, sample_id='fakevv-00000', claim='Incorrect parsing')
+        manifest = self.root / 'prepared.jsonl'
+        manifest.write_text(json.dumps(record) + '\n')
+        original = manifest.read_bytes()
+        output = self.root / 'fixed.jsonl'
+        with patch('mmmisinfo.video.cli.SoCLaaSClient', side_effect=AssertionError('No API')):
+            main(['repair-inputs', '--manifest', str(manifest), '--annotations', str(annotations),
+                  '--output', str(output)])
+            with self.assertRaisesRegex(ValueError, 'new output path'):
+                main(['repair-inputs', '--manifest', str(manifest), '--annotations', str(annotations),
+                      '--output', str(manifest)])
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(json.loads(output.read_text())['claim'], 'Correct.')
 
     def test_tool_failure_is_reported_without_creating_a_source(self):
         selected = route()

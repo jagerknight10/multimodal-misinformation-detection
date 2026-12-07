@@ -14,6 +14,10 @@ Use the supplied media and observations. A fake decision can concern the pairing
 not only altered video pixels. Keep repeated statements separate from corroboration.
 Cite only supplied references. If evidence is insufficient, state that limitation
 and choose the best-supported binary decision. Do not invent tool results.
+Keep the literal claim separate from topic coverage. A news title can state a fact
+that is not repeated in the supplied excerpt. A studio shot, missing event footage,
+or a transcript that omits a detail does not refute that detail. Administrative,
+historical, or policy facts often need an external source rather than more frames.
 You receive still frames, not a playable video or an audio stream. Describe speech
 only when a transcript is supplied. Text that looks like subtitles remains visible
 text; do not claim to have heard it or to have checked the complete audio.'''
@@ -24,8 +28,17 @@ DECISION = '''Return one JSON object, without a reasoning trace:
  "findings":[{"claim":"literal assertion", "status":"supports, contradicts, insufficient, or uncertain",
  "channel":"visual, on_screen_text, speech, or external",
  "evidence_refs":["supplied reference"], "observation":"specific fact or visible detail"}]}
-Use exact values from the alternatives. Missing evidence alone proves neither
-option. State when a binary decision remains uncertain. Do not output other task
+Use exact values from the alternatives. First assess support and contradiction;
+then give the required binary prediction. A fake prediction requires a stated
+contradiction to be evidence-based; a real prediction requires stated support.
+When neither is established, report evidence_sufficiency as insufficient and keep
+all unsupported findings insufficient or uncertain. The binary prediction is then
+a forced choice, not a verified conclusion. Do not justify it by claiming that
+missing footage, an omitted transcript detail, or an absent search result proves
+falsehood. Do not automatically choose real or fake when evidence is missing.
+If relevant material assertions are contradicted, explain the specific conflict;
+do not substitute a related topic or a generic scene for the asserted event.
+State when a binary decision remains uncertain. Do not output other task
 categories. Every evidence reference must exist in the supplied input.'''
 
 
@@ -56,6 +69,8 @@ def router_instructions(available_tools, max_tools):
 "route_reasons":{{"selected identifier":"specific question"}},
 "unresolved_questions":["specific unresolved question"],
 "tool_requests":[{{"tool":"available tool", "question":"specific question",
+"evidence_need":"visual_detail, visible_text, spoken_content, or external_fact",
+"expected_observation":"what this tool could return to settle the question",
 "query":"search text only for search", "start_seconds":0, "end_seconds":1,
 "frame_index":0}}]}}
 Available check identifiers: {', '.join(CHECKS)}.
@@ -63,6 +78,12 @@ The only executable tools in this request are: {', '.join(available_tools) or 'n
 {tool_details}
 No other tool may appear in tool_requests. State a missing capability in
 unresolved_questions rather than requesting an unavailable tool.
+Match evidence_need exactly: inspect_clip uses visual_detail, read_text uses
+visible_text, transcribe_audio uses spoken_content, and search uses external_fact.
+More frames cannot establish an administrative action or an event's factual truth
+without an observable cue. If search is unavailable, leave an external fact open;
+do not replace search with a frame request. Select an interval only when a specific
+additional visible observation could resolve a claim element, not to seek agreement.
 Request at most {max_tools} tools,
 at most one clip inspection, and at most one audio transcription. For inspect_clip,
 provide start_seconds and end_seconds. For read_text, provide a zero-based frame_index.
@@ -84,5 +105,8 @@ def input_text(record, observations=None, route=None):
     for key in ('transcript', 'ocr'):
         if isinstance(supplied.get(key), dict):
             supplied[key] = {k: v for k, v in supplied[key].items() if k != 'api_response'}
-    return json.dumps({'input': supplied, 'tool_observations': observations or [],
+    observations = [dict(o, frames=[{k: f.get(k) for k in ('reference', 'time_seconds')}
+                                    for f in o['frames']]) if 'frames' in o else o
+                    for o in observations or []]
+    return json.dumps({'input': supplied, 'tool_observations': observations,
                        'route': route}, ensure_ascii=False)

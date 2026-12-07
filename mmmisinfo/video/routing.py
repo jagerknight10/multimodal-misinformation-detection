@@ -47,6 +47,12 @@ def validate_route(raw, available_tools, record, max_tools=3):
         name = request['tool']
         if not isinstance(request.get('question'), str) or not request['question'].strip():
             raise ValueError('Tool request needs a question')
+        needs = {'inspect_clip': 'visual_detail', 'read_text': 'visible_text',
+                 'transcribe_audio': 'spoken_content', 'search': 'external_fact'}
+        if request.get('evidence_need') != needs[name]:
+            raise ValueError('Requested tool cannot provide the required evidence type')
+        if not isinstance(request.get('expected_observation'), str) or not request['expected_observation'].strip():
+            raise ValueError('Tool request needs the observation that could resolve its question')
         if name in ('inspect_clip', 'transcribe_audio') and name in used:
             raise ValueError(f'Only one {name} request is allowed')
         used.append(name)
@@ -102,5 +108,15 @@ def parse_decision(raw, references):
             raise ValueError('Finding needs an observation channel')
         if isinstance(references, dict) and any(channel not in references[ref] for ref in refs):
             raise ValueError('Evidence reference does not provide the claimed channel')
-    return {key: decision[key] for key in ('verdict', 'evidence_sufficiency',
-                                          'reason', 'uncertainty', 'findings')}
+    decisive_status = 'contradicts' if decision['verdict'] == 'fake' else 'supports'
+    decisive = any(f['status'] == decisive_status for f in findings)
+    if decision['evidence_sufficiency'] == 'sufficient' and not decisive:
+        raise ValueError('A sufficient decision needs a finding supporting that decision')
+    if decision['evidence_sufficiency'] == 'insufficient' and decision['uncertainty'].strip().lower() == 'none':
+        raise ValueError('An insufficient decision must state its unresolved uncertainty')
+    result = {key: decision[key] for key in ('verdict', 'evidence_sufficiency',
+                                            'reason', 'uncertainty', 'findings')}
+    result['verification_status'] = ('evidence_based' if decisive and
+                                     decision['evidence_sufficiency'] == 'sufficient' else 'unresolved')
+    result['forced_choice'] = result['verification_status'] == 'unresolved'
+    return result

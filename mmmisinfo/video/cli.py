@@ -12,7 +12,7 @@ import certifi
 from ..benchmark.soclaas import SoCLaaSClient
 from ..benchmark.runner import RateLimiter
 from .client import PacedClient
-from .data import audit, load_fakevv, read_rows, select_sources, write_rows
+from .data import audit, load_fakevv, read_rows, select_sources, write_rows, repair_inputs, select_samples
 from .media import inspect_video, sample_frames, transcribe_video
 from .runner import run
 from .tools import read_text
@@ -31,6 +31,10 @@ def parser():
     convert.add_argument('--output', type=Path, required=True)
     convert.add_argument('--max-videos', type=int)
     convert.add_argument('--seed', type=int, default=20261125)
+    repair = commands.add_parser('repair-inputs', help='Repair title parsing without repeating media processing')
+    repair.add_argument('--manifest', type=Path, required=True)
+    repair.add_argument('--annotations', type=Path, required=True)
+    repair.add_argument('--output', type=Path, required=True)
     download = commands.add_parser('download-media', help='Download only the FakeVV media named in a manifest')
     download.add_argument('--manifest', type=Path, required=True)
     download.add_argument('--videos', action='store_true', help='Also download the raw video files')
@@ -49,7 +53,9 @@ def parser():
     evaluate = commands.add_parser('run', help='Run or resume a condition with terminal saved errors')
     evaluate.add_argument('--manifest', type=Path, required=True)
     evaluate.add_argument('--output-dir', type=Path, required=True)
-    evaluate.add_argument('--condition', choices=['baseline', 'unified', 'routed'], default='routed')
+    evaluate.add_argument('--condition', choices=['baseline', 'unified', 'routed'], default='unified')
+    evaluate.add_argument('--sample-id', action='append', help='Run these exact IDs; repeat for several samples')
+    evaluate.add_argument('--with-search', action='store_true', help='Retrieve one fixed claim query before any condition')
     evaluate.add_argument('--model', default='qwen3-vl:32b')
     evaluate.add_argument('--router-model')
     evaluate.add_argument('--cache-dir', type=Path, default=Path('data/video/cache'))
@@ -93,6 +99,15 @@ def main(argv=None):
         report = audit(records)
         args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
         print(json.dumps(report, indent=2))
+    elif args.command == 'repair-inputs':
+        if args.output.resolve() == args.manifest.resolve():
+            raise ValueError('Use a new output path to preserve the original prepared inputs')
+        records = repair_inputs(read_rows(args.manifest), args.annotations)
+        if args.output.exists() and read_rows(args.output) != records:
+            raise ValueError('Output already contains other inputs; choose a new output path')
+        write_rows(args.output, records)
+        print(json.dumps({'examples': len(records), 'output': str(args.output),
+                          'media_and_observations': 'preserved; no API calls'}))
     elif args.command == 'download-media':
         if args.max_new_files < 1:
             raise ValueError('max-new-files must be positive')
@@ -147,8 +162,10 @@ def main(argv=None):
         write_rows(args.output, records)
         print(json.dumps(audit(records), indent=2))
     elif args.command == 'run':
-        result = run(read_rows(args.manifest), args.output_dir, args.condition, args.model,
+        records = select_samples(read_rows(args.manifest), args.sample_id)
+        result = run(records, args.output_dir, args.condition, args.model,
                      args.router_model, args.cache_dir, args.allow_search, args.allow_asr,
                      args.allow_ocr, args.asr_model, args.max_tools, args.rpm,
-                     args.max_output_tokens, args.max_new_samples, dry_run=args.dry_run)
+                     args.max_output_tokens, args.max_new_samples, dry_run=args.dry_run,
+                     with_search=args.with_search)
         print(json.dumps(result, indent=2))
