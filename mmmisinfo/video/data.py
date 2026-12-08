@@ -101,6 +101,35 @@ def select_sources(records, max_videos=None, seed=20261125):
     return [row for row in records if row['source_video_id'] in selected]
 
 
+def split_sources(records, first_size=1000, seed=42):
+    """Make an exact-size, seeded partition without separating a source video."""
+    if not 0 < first_size < len(records):
+        raise ValueError('First size must be between 1 and the manifest size minus 1')
+    if len({r['sample_id'] for r in records}) != len(records):
+        raise ValueError('Repeated sample IDs')
+    groups = Counter(r['source_video_id'] for r in records)
+    sources = sorted(groups)
+    random.Random(seed).shuffle(sources)
+    # Whole groups can have different sizes. Keep a path to each reachable total
+    # so exactly first_size examples are selected, rather than cutting a group.
+    reachable = {0: None}
+    for source in sources:
+        for count in sorted(reachable, reverse=True):
+            total = count + groups[source]
+            if total <= first_size and total not in reachable:
+                reachable[total] = (count, source)
+        if first_size in reachable:
+            break
+    if first_size not in reachable:
+        raise ValueError('Cannot make the requested size while keeping source videos together')
+    selected, count = set(), first_size
+    while count:
+        count, source = reachable[count]
+        selected.add(source)
+    return ([r for r in records if r['source_video_id'] in selected],
+            [r for r in records if r['source_video_id'] not in selected])
+
+
 def audit(records):
     counts = Counter(row['source_video_id'] for row in records)
     return {'examples': len(records), 'source_videos': len(counts),

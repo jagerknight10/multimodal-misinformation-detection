@@ -4,6 +4,14 @@ The next experiment uses fixed models, the refined verification workflow, and
 bounded tools to classify video misinformation. It starts with FakeVV and then
 moves to FakeTT and FakeSV. Separate video specialists are a later step.
 
+The next evaluation covers 1,000 FakeVV examples, with the remaining 1,000 reserved
+for later evaluation. A fixed source-group split (seed 42) gives 498 videos,
+512 fake examples, and 488 real examples in the first cohort. The remaining cohort
+has 499 different videos, 505 fake examples, and 495 real examples. Retrieval is
+frozen once before classification so all three conditions receive the same evidence,
+including recorded read failures. The first comparison uses 4,000 classification
+calls. Preparation and inference reuse caches or saved progress across allocations.
+
 ## Dataset inputs
 
 | Dataset | What it provides | Use |
@@ -61,7 +69,7 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 81 offline checks pass and cover the simplified response parser, article extraction,
+The offline checks cover the simplified response parser, article extraction,
 passage selection, failed page reads, cache reuse, and passage delivery in all
 three conditions. A live public article read also passed, including redirect
 handling, extraction, exact passage selection, and cache replay. Both
@@ -85,3 +93,7 @@ object with `verdict` and `reason`. Routed specialist reports have no fixed inte
 schema. The code keeps raw replies and does not grade report fields or change
 predictions. Tool availability, budgets, and media bounds remain checked.
 Progress scores exclude pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).
+The current 10-example cluster pilot completed with no inference errors: all three
+conditions scored 7/10 with macro-F1 about 0.697. Baseline and unified predictions
+matched; routed exchanged one correct and one incorrect prediction. These pilot
+results are separate from the fixed 1,000-example evaluation.

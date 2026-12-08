@@ -13,7 +13,9 @@ import certifi
 from ..benchmark.soclaas import SoCLaaSClient
 from ..benchmark.runner import RateLimiter
 from .client import PacedClient
-from .data import audit, load_fakevv, read_rows, select_sources, write_rows, repair_inputs, select_samples
+from .data import (audit, digest, load_fakevv, read_rows, select_sources, split_sources,
+                   write_json, write_rows, repair_inputs, select_samples)
+from .evidence import freeze_evidence
 from .media import inspect_video, sample_frames, transcribe_video
 from .runner import run
 from .tools import read_text
@@ -32,6 +34,11 @@ def parser():
     convert.add_argument('--output', type=Path, required=True)
     convert.add_argument('--max-videos', type=int)
     convert.add_argument('--seed', type=int, default=20261125)
+    split = commands.add_parser('split', help='Keep source videos together in a fixed first and remaining cohort')
+    split.add_argument('--manifest', type=Path, required=True)
+    split.add_argument('--output-dir', type=Path, required=True)
+    split.add_argument('--first-size', type=int, default=1000)
+    split.add_argument('--seed', type=int, default=42)
     repair = commands.add_parser('repair-inputs', help='Repair title parsing without repeating media processing')
     repair.add_argument('--manifest', type=Path, required=True)
     repair.add_argument('--annotations', type=Path, required=True)
@@ -39,6 +46,8 @@ def parser():
     download = commands.add_parser('download-media', help='Download only the FakeVV media named in a manifest')
     download.add_argument('--manifest', type=Path, required=True)
     download.add_argument('--videos', action='store_true', help='Also download the raw video files')
+    download.add_argument('--videos-only', action='store_true',
+                          help='Download only raw videos for prepare --sample-video')
     download.add_argument('--max-new-files', type=int, default=20)
     prepare = commands.add_parser('prepare', help='Prepare local media and optional ASR/text observations')
     prepare.add_argument('--manifest', type=Path, required=True)
@@ -51,6 +60,11 @@ def parser():
     prepare.add_argument('--model', default='qwen3-vl:32b')
     prepare.add_argument('--asr-model', default='whisper-large-v3')
     prepare.add_argument('--rpm', type=float, default=2)
+    freeze = commands.add_parser('freeze-evidence', help='Collect search and page passages once for all conditions')
+    freeze.add_argument('--manifest', type=Path, required=True)
+    freeze.add_argument('--output', type=Path, required=True)
+    freeze.add_argument('--cache-dir', type=Path, default=Path('data/video/cache'))
+    freeze.add_argument('--max-new-samples', type=int)
     evaluate = commands.add_parser('run', help='Run or resume a condition with terminal saved errors')
     evaluate.add_argument('--manifest', type=Path, required=True)
     evaluate.add_argument('--output-dir', type=Path,
@@ -113,15 +127,33 @@ def main(argv=None):
         write_rows(args.output, records)
         print(json.dumps({'examples': len(records), 'output': str(args.output),
                           'media_and_observations': 'preserved; no API calls'}))
+    elif args.command == 'split':
+        records = read_rows(args.manifest)
+        first, remaining = split_sources(records, args.first_size, args.seed)
+        report = {'seed': args.seed, 'manifest_hash': digest(records)}
+        for name, rows in (('first', first), ('remaining', remaining)):
+            path = args.output_dir / f'{name}.jsonl'
+            if path.exists() and read_rows(path) != rows:
+                raise ValueError('Split output contains other examples; use another output directory')
+            report[name] = {'examples': len(rows), 'source_videos': len({r['source_video_id'] for r in rows}),
+                            'expected_decisions': {v: sum(r['expected_verdict'] == v for r in rows)
+                                                   for v in ('real', 'fake')}, 'manifest': str(path)}
+        for name, rows in (('first', first), ('remaining', remaining)):
+            write_rows(args.output_dir / f'{name}.jsonl', rows)
+        write_json(args.output_dir / 'split.json', report)
+        print(json.dumps(report, indent=2))
     elif args.command == 'download-media':
         if args.max_new_files < 1:
             raise ValueError('max-new-files must be positive')
         downloads = {}
         for record in read_rows(args.manifest):
             source = record['source_video_id']
-            for frame in record['frames']:
-                downloads[frame['path']] = ('FakeVV_testset', source + '/' + Path(frame['path']).name)
-            if args.videos and record.get('video_path'):
+            if not args.videos_only:
+                for frame in record['frames']:
+                    downloads[frame['path']] = ('FakeVV_testset', source + '/' + Path(frame['path']).name)
+            if args.videos_only and not record.get('video_path'):
+                raise ValueError('videos-only requires video_path for every example')
+            if (args.videos or args.videos_only) and record.get('video_path'):
                 downloads[record['video_path']] = ('FakeVV_testset_video', source + '.mp4')
         completed = 0
         for destination, (dataset, relative) in downloads.items():
@@ -146,7 +178,7 @@ def main(argv=None):
             raise ValueError('RPM must be positive')
         client = (PacedClient(SoCLaaSClient(model=args.model, max_retries=0), RateLimiter(args.rpm))
                   if args.transcribe or args.read_text else None)
-        for record in records:
+        for index, record in enumerate(records, 1):
             video = record.get('video_path')
             if args.sample_video:
                 if not video:
@@ -164,8 +196,14 @@ def main(argv=None):
                 record['transcript'] = transcribe_video(video, args.cache_dir, client, args.asr_model)
             if args.read_text:
                 record['ocr'] = read_text(client, record['frames'], args.cache_dir)
+            print(f"prepare: {index}/{len(records)} {record['sample_id']}", flush=True)
         write_rows(args.output, records)
         print(json.dumps(audit(records), indent=2))
+    elif args.command == 'freeze-evidence':
+        if args.output.resolve() == args.manifest.resolve():
+            raise ValueError('Use a separate output path for frozen evidence')
+        result = freeze_evidence(read_rows(args.manifest), args.output, args.cache_dir, args.max_new_samples)
+        print(json.dumps(result, indent=2))
     elif args.command == 'run':
         records = select_samples(read_rows(args.manifest), args.sample_id)
         output_dir = args.output_dir or Path('results/video') / datetime.now().strftime('%Y%m%d_%H%M%S_%f')

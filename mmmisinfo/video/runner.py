@@ -1,5 +1,6 @@
 """Resumable baseline, unified, and routed video evaluation."""
 
+import copy
 import json
 import re
 import time
@@ -22,12 +23,18 @@ def validate_records(records):
     ids = [r['sample_id'] for r in records]
     if len(ids) != len(set(ids)):
         raise ValueError('Repeated sample IDs')
+    if any('frozen_search' in r for r in records) and not all('frozen_search' in r for r in records):
+        raise ValueError('Frozen search evidence must be present for every example')
     hashes = {}
     for record in records:
         if record.get('expected_verdict') not in ('real', 'fake'):
             raise ValueError('Expected decision must be real or fake')
         if not isinstance(record.get('claim'), str) or not record['claim'].strip():
             raise ValueError('Missing claim')
+        if 'frozen_search' in record:
+            observation = record['frozen_search']['observation']
+            if observation.get('tool') != 'search' or observation.get('query') != record['claim'][:500]:
+                raise ValueError('Frozen search evidence does not match the claim')
         if re.search(r"['\"],\s*the news audio is\s*['\"]", record['claim'], re.IGNORECASE):
             raise ValueError('Claim contains an embedded transcript; run repair-inputs before inference')
         if not 1 <= len(record['frames']) <= 64:
@@ -98,6 +105,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
     if rpm <= 0 or max_tokens < 1 or (max_new_samples is not None and max_new_samples < 1):
         raise ValueError('RPM, output tokens, and sample limit must be positive')
     media_hashes = validate_records(records)
+    frozen = all('frozen_search' in r for r in records)
     router_model = router_model or model
     # Include executable code and skill contents so resume cannot mix methods.
     code_paths = list(Path(__file__).parent.glob('*.py')) + [
@@ -116,7 +124,8 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                                  for path in code_paths},
               'allow_search': allow_search, 'allow_asr': allow_asr, 'allow_ocr': allow_ocr,
               'with_search': with_search,
-              'page_reader': reader_settings() if with_search or allow_search else None,
+              'evidence_source': 'frozen' if frozen else ('live_fixed_search' if with_search else 'prepared'),
+              'page_reader': reader_settings() if allow_search or (with_search and not frozen) else None,
               'asr_model': asr_model, 'max_tools': max_tools, 'max_tokens': max_tokens,
               'temperature': 0, 'rpm': rpm}
     root = Path(output_dir)
@@ -136,7 +145,8 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
         return {'examples': len(records), 'pending': len(pending), 'condition': condition,
                 'skill_version': _skill_version(),
                 'max_model_calls_per_sample': 2 + max_tools if condition == 'routed' else 1,
-                'fixed_search_queries_per_sample': 1 if with_search else 0,
+                'fixed_search_queries_per_sample': 1 if with_search and not frozen else 0,
+                'evidence_source': config['evidence_source'],
                 'page_reader': config['page_reader'],
                 'available_tools': sorted(set(t for r in records for t in available_tools(
                     r, allow_search, allow_asr, allow_ocr)))}
@@ -157,12 +167,17 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                  'expected_verdict': record['expected_verdict'], 'model': model,
                  'skill_version': _skill_version(),
                  'condition': condition, 'input_hash': digest(model_input(record)),
+                 'evidence_source': config['evidence_source'],
                  'decision': {}, 'route': None, 'tool_observations': [],
                  'tool_traces': [], 'api_responses': {}, 'error': None}
         started = time.monotonic()
         try:
             route, observations, extra = None, [], []
-            if with_search:
+            if frozen:
+                snapshot = record['frozen_search']
+                observations.append(copy.deepcopy(snapshot['observation']))
+                saved['tool_traces'].append({**copy.deepcopy(snapshot['trace']), 'frozen': True})
+            elif with_search:
                 try:
                     observation, trace = search_evidence(record['claim'][:500], cache_root, 'fixed-search')
                     observations.append(observation)

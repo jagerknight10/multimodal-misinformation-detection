@@ -35,5 +35,5 @@ prompts do not use a fixed true or false fallback when evidence is missing.
 ## Checks
 
 ```sh
-python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages mmmisinfo.benchmark.test_skill_v2 mmmisinfo.benchmark.test_pipeline mmmisinfo.benchmark.test_serper_experiment mmmisinfo.benchmark.m4fc.test_m4fc_pilot mmmisinfo.retrieval.test_serper -v
+python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_batch mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages mmmisinfo.benchmark.test_skill_v2 mmmisinfo.benchmark.test_pipeline mmmisinfo.benchmark.test_serper_experiment mmmisinfo.benchmark.m4fc.test_m4fc_pilot mmmisinfo.retrieval.test_serper -v
 ```

@@ -209,10 +209,96 @@ repeating transcription or frame extraction. It writes a new manifest and keeps
 the existing observations. Malformed old claims are rejected before inference.
 See [the diagnostic rerun commands](../../reports/video_extension/diagnostic_rerun.md).
 
+## First 1,000 examples, with 1,000 reserved for later
+
+The larger evaluation uses a fixed seed and keeps every source video's examples
+together. This is a first evaluation cohort, not the first 1,000 annotation rows.
+On the released data, seed 42 gives 1,000 examples from 498 videos (512 fake,
+488 real). The separate remaining cohort has 1,000 examples from 499 different
+videos (505 fake, 495 real). No source video appears in both cohorts.
+
+Run the following from the cluster checkout. Keep the current model and skills
+fixed while completing the first cohort. All paths can instead be absolute paths
+on shared storage. The remaining cohort is only written as metadata; these commands
+do not download its media, retrieve its evidence, or classify it.
+
+Create the full metadata manifest from the existing annotations, then split it:
+
+```bash
+python -m mmmisinfo.video import-fakevv \
+  --annotations data/video/FakeVV/raw/fakevv_test_data.json \
+  --frame-root data/video/FakeVV/frames \
+  --video-root data/video/FakeVV/videos \
+  --output data/video/FakeVV/all.jsonl
+python -m mmmisinfo.video split \
+  --manifest data/video/FakeVV/all.jsonl \
+  --first-size 1000 --seed 42 \
+  --output-dir data/video/FakeVV/split_1000
+```
+
+Download and prepare only the first cohort, using the same eight sampled frames,
+Whisper transcription, and visible-text extraction as the pilot:
+
+```bash
+python -m mmmisinfo.video download-media \
+  --manifest data/video/FakeVV/split_1000/first.jsonl \
+  --videos-only --max-new-files 1000
+python -m mmmisinfo.video prepare \
+  --manifest data/video/FakeVV/split_1000/first.jsonl \
+  --output data/video/FakeVV/split_1000/prepared.jsonl \
+  --sample-video --frames 8 --transcribe --read-text --rpm 2
+```
+
+`--videos-only` avoids downloading released frames that raw-video sampling replaces.
+Repeat download or preparation commands after an interruption. Existing downloads,
+sampled frames, transcripts, and OCR are reused. Preparation prints progress and
+publishes its output manifest after every example has been prepared.
+
+Retrieve and freeze search results and article passages once:
+
+```bash
+python -m mmmisinfo.video freeze-evidence \
+  --manifest data/video/FakeVV/split_1000/prepared.jsonl \
+  --output data/video/FakeVV/split_1000/frozen.jsonl \
+  --max-new-samples 50
+```
+
+Repeat that command until `complete` is true and `completed` is 1000. It checkpoints
+each example under `frozen_evidence/` and publishes `frozen.jsonl` only when all
+examples are complete. A search API failure stops collection and can be retried;
+page failures are recorded in the snapshot. Once a sample is frozen, its failed
+page reads are also replayed unchanged across conditions. No model calls are used
+to collect evidence. The collector refuses to mix changed input or reader settings.
+
+Run all three conditions against the same frozen manifest:
+
+```bash
+for condition in baseline unified routed; do
+  python -m mmmisinfo.video run \
+    --manifest data/video/FakeVV/split_1000/frozen.jsonl \
+    --output-dir results/video/fakevv_first1000_v2 \
+    --model qwen3-vl:32b --condition "$condition" \
+    --skill-version v2 --max-tools 0 --rpm 2
+done
+```
+
+The runner loads frozen evidence automatically. `--with-search` is unnecessary;
+when supplied, it still reuses the snapshot. `--max-tools 0` disables additional
+router tools, so every condition receives identical prepared observations and
+external evidence. Saved rows identify `evidence_source` as `frozen`.
+
+This comparison needs 4,000 classification calls, about 33 hours at 2 RPM plus
+request overhead. ASR and OCR preparation add up to 996 calls before cache reuse.
+Use the same classification command and fixed output directory to resume across
+Slurm allocations. Completed rows are skipped. Optional `--max-new-samples` caps
+new examples per condition; it does not change the cohort or resume settings.
+Keep the same code, manifest, model, RPM, and skill version for continuations.
+Review the first cohort before preparing `remaining.jsonl` for the second phase.
+
 ## Offline checks
 
 ```sh
-python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages -v
+python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_batch mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages -v
 ```
 
 The checks cover input separation, source-group selection, frame order, unavailable
