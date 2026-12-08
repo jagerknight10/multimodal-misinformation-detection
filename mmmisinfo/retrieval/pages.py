@@ -17,7 +17,8 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 import certifi
 
 MAX_PAGES = 3
-MAX_BYTES = 2_000_000
+MAX_PAGE_ATTEMPTS = 5
+MAX_BYTES = 12_000_000
 TIMEOUT_SECONDS = 15
 MAX_PASSAGES = 3
 PASSAGE_CHARS = 1200
@@ -28,6 +29,7 @@ STOP_WORDS = frozenset('a an and are as at be been by for from had has have in i
 def reader_settings():
     return {'method': 'article-passages-v1', 'extractor': 'trafilatura',
             'extractor_version': version('trafilatura'), 'max_pages_per_search': MAX_PAGES,
+            'max_page_attempts_per_search': MAX_PAGE_ATTEMPTS,
             'max_bytes': MAX_BYTES, 'timeout_seconds': TIMEOUT_SECONDS,
             'max_passages_per_page': MAX_PASSAGES, 'passage_chars': PASSAGE_CHARS}
 
@@ -86,6 +88,7 @@ def cached_page(url, cache_dir):
             page.update(final_url=response.geturl(), http_status=response.status,
                         content_type=response.headers.get_content_type())
             body = response.read(MAX_BYTES + 1)
+        page.update(downloaded_bytes=len(body), body_complete=len(body) <= MAX_BYTES)
         raw_path = root / (hashlib.sha256(body).hexdigest() + '.body')
         _save(raw_path, body)
         page['body_path'] = str(raw_path.resolve())

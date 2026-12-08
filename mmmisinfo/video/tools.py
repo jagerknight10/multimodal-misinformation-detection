@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from urllib.parse import urldefrag
 
-from ..retrieval.pages import MAX_PAGES, cached_page, select_passages
+from ..retrieval.pages import MAX_PAGES, MAX_PAGE_ATTEMPTS, cached_page, select_passages
 from ..retrieval.serper import cached_search, load_serper_api_key
 from .data import digest, file_digest, write_json
 from .media import sample_frames, transcribe_video
@@ -50,13 +50,14 @@ def available_tools(record, allow_search=False, allow_asr=False, allow_ocr=False
 def search_evidence(query, cache_root, reference):
     result, path, hit = cached_search(query, 'search', Path(cache_root) / 'search', load_serper_api_key())
     sources, pages, seen = [], [], set()
-    for index, item in enumerate(result['response'].get('organic', [])[:5], 1):
+    pages_read = 0
+    for index, item in enumerate(result['response'].get('organic', [])[:MAX_PAGE_ATTEMPTS], 1):
         source = {'reference': f'{reference}-source{index}',
                   **{key: item.get(key, '') for key in ('title', 'link', 'snippet', 'date')},
                   'read_status': 'not_read'}
         sources.append(source)
         url = urldefrag(source['link'])[0] if source['link'] else ''
-        if not url or url in seen or len(seen) >= MAX_PAGES:
+        if not url or url in seen or pages_read >= MAX_PAGES:
             continue
         seen.add(url)
         try:
@@ -70,6 +71,7 @@ def search_evidence(query, cache_root, reference):
                 source.update(page_title=page.get('title'), page_date=page.get('date'),
                               passages=[{'reference': f"{source['reference']}-p{i}", **passage}
                                         for i, passage in enumerate(select_passages(page['text'], query), 1)])
+                pages_read += 1
         except Exception as exc:
             source.update(read_status='failed', error=f'{type(exc).__name__}: {exc}'[:700],
                           error_stage='page_read')

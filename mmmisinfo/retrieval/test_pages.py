@@ -86,6 +86,17 @@ class PageTests(unittest.TestCase):
         self.assertFalse(hit)
         self.assertEqual(self.opener.open.call_count, 2)
 
+    def test_large_html_wrapper_keeps_the_article_and_short_passages(self):
+        body = ARTICLE.replace(b'</head>', b'<script>' + b' ' * 2_100_000 + b'</script></head>')
+        self.opener.open.return_value = Response(body)
+        page, _, _ = cached_page('https://news.example/large-article', self.root)
+        self.assertEqual(page['read_status'], 'read')
+        self.assertGreater(page['downloaded_bytes'], 2_000_000)
+        self.assertTrue(page['body_complete'])
+        self.assertIn('closed the main channel', page['text'])
+        self.assertLess(len(page['text']), 2000)
+        self.assertTrue(all(len(p['text']) <= 1200 for p in select_passages(page['text'], 'channel')))
+
     def test_empty_extraction_saves_raw_body_and_extraction_error(self):
         body = b'<html><body><script>only script content</script></body></html>'
         self.opener.open.return_value = Response(body)
@@ -105,6 +116,7 @@ class PageTests(unittest.TestCase):
             result, _, _ = cached_page('https://news.example/large', self.root)
         self.assertEqual(result['read_status'], 'failed')
         self.assertIn('exceeds', result['error'])
+        self.assertFalse(result['body_complete'])
         self.assertNotIn('text', result)
 
     def test_private_urls_and_redirects_are_rejected_before_fetch(self):

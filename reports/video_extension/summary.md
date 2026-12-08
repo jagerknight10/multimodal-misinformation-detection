@@ -61,7 +61,7 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 79 offline checks pass and cover the simplified response parser, article extraction,
+The 81 offline checks pass and cover the simplified response parser, article extraction,
 passage selection, failed page reads, cache reuse, and passage delivery in all
 three conditions. A live public article read also passed, including redirect
 handling, extraction, exact passage selection, and cache replay. Both
@@ -71,6 +71,12 @@ FakeVV check completed routing, interval inspection, and classification through
 SoCLaaS; that check preceded the corrections. The transcription endpoint also
 accepted a one-second WAV request. These checks verify operation, not performance.
 The corrected method must be rerun on the cluster samples before assessing accuracy.
+
+The first cluster retrieval run rejected a CNN page because its HTML exceeded
+the original 2 MB cap. A direct read found about 5.9 MB of HTML but only about
+5,500 characters of article text. The response cap is now 12 MB; passage limits
+are unchanged. Failed pages no longer consume one of the three successful-page
+slots, and retrieval tries at most five search results. HTTP failures remain visible.
 
 V2 is now the default skill bundle, with an explicit `--skill-version` override.
 The unified condition is the default. Fixed claim retrieval is available to

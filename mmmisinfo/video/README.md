@@ -147,7 +147,9 @@ miss. This differs from `--allow-search`, which lets the router formulate querie
 Keep these experiments in separate output folders.
 
 Both search modes now read pages automatically. Each search returns up to five
-results and attempts to read the first three unique result URLs in search order.
+results and tries unique URLs in search order until three pages are read. A failed
+read does not use a successful-page slot; later results are tried, with at most
+five page attempts per search.
 The reader extracts article text and selects up to three passages per page using
 query-word overlap. Passages are exact excerpts with source references and character
 offsets, each limited to 1,200 characters. If no query words match, opening context
@@ -160,7 +162,8 @@ Page reading adds ordinary HTTP GET requests, with no additional model calls or
 API key. `--max-tools` counts router requests; each search request includes its
 page reads. `--with-search` includes page reading even with `--max-tools 0`.
 The reader accepts public HTTP(S) HTML or plain-text pages, checks redirects, and
-limits each response to 2 MB with a 15-second socket timeout. PDFs, browser-only
+limits each response to 12 MB with a 15-second socket timeout. This accommodates
+large HTML wrappers while keeping model passages short. PDFs, browser-only
 pages, and blocked requests can fail. Failed or unread pages remain explicitly
 marked; only their search snippets remain available. A failed read is not evidence
 that a claim is false. Reverse-image search remains separate future work.
@@ -168,7 +171,8 @@ that a claim is false. Reverse-image search remains separate future work.
 Successful pages are cached by URL and extractor settings under `--cache-dir/pages`.
 The cache saves the downloaded body, complete extracted article text, final URL,
 fetch time, HTTP status, and extractor version. Query-specific passages are selected
-from that saved text on each use. Failed reads are saved for inspection and retried
+from that saved text on each use. The cache also records downloaded byte counts
+and whether the saved body is complete. Failed reads are saved for inspection and retried
 on the next request. `tool_traces[].pages` records cache paths, cache hits, and
 fetch/extraction errors. `tool_observations[].sources` shows the exact passages sent
 to the model. Summaries report `pages_read` and `page_errors` separately from

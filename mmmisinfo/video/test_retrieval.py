@@ -38,15 +38,30 @@ class RetrievalTests(unittest.TestCase):
         with patch('mmmisinfo.video.tools.cached_search', return_value=(self.search_result, self.root / 'search.json', True)), \
              patch('mmmisinfo.video.tools.cached_page', side_effect=[
                  (good, self.root / 'a.json', False), (bad, self.root / 'b.json', False),
-                 (good, self.root / 'c.json', True)]) as reader:
+                 (good, self.root / 'c.json', True), (good, self.root / 'd.json', False)]) as reader:
             observation, trace = search_evidence('channel closure', self.root, 'search1')
-        self.assertEqual(reader.call_count, 3)
+        self.assertEqual(reader.call_count, 4)
         self.assertEqual([s['read_status'] for s in observation['sources']],
-                         ['read', 'not_read', 'failed', 'read', 'not_read'])
+                         ['read', 'not_read', 'failed', 'read', 'read'])
         self.assertEqual(observation['sources'][0]['passages'][0]['reference'], 'search1-source1-p1')
         self.assertNotIn('passages', observation['sources'][2])
         self.assertEqual(trace['pages'][1]['error_stage'], 'fetch')
         self.assertNotIn('text', trace['pages'][0])  # Full text remains in the page cache.
+        with patch('mmmisinfo.video.tools.cached_search', return_value=(self.search_result, self.root / 'search.json', True)), \
+             patch('mmmisinfo.video.tools.cached_page', return_value=(good, self.root / 'page.json', True)) as reader:
+            observation, _ = search_evidence('channel closure', self.root, 'search1')
+        self.assertEqual(reader.call_count, 3)
+        self.assertEqual(observation['sources'][-1]['read_status'], 'not_read')
+
+    def test_all_failed_pages_keep_the_five_result_attempt_limit(self):
+        self.search_result['response']['organic'] = [{'link': f'https://news.example/{i}'} for i in range(7)]
+        failed = {'read_status': 'failed', 'error': 'HTTPError: 451', 'error_stage': 'fetch'}
+        with patch('mmmisinfo.video.tools.cached_search', return_value=(self.search_result, self.root / 'search.json', True)), \
+             patch('mmmisinfo.video.tools.cached_page', return_value=(failed, self.root / 'page.json', False)) as reader:
+            observation, trace = search_evidence('channel closure', self.root, 'search1')
+        self.assertEqual(reader.call_count, 5)
+        self.assertEqual(len(observation['sources']), 5)
+        self.assertEqual(len(trace['pages']), 5)
 
     def test_all_three_modes_receive_article_passages_and_reuse_the_page(self):
         with patch('mmmisinfo.video.tools.cached_search', return_value=(self.search_result, self.root / 'search.json', True)), \

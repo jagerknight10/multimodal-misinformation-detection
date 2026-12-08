@@ -64,6 +64,8 @@ pages, and passes extracted passages to each condition. The zero router-tool bud
 keeps additional router requests disabled; the fixed search still reads pages.
 Shared cached search results and successful page snapshots are reused across modes.
 Failed reads can be retried and are reported as `page_errors`.
+Within each search, a failed page read also allows a later result to be tried.
+The reader stops after three successful unique pages or five attempts.
 
 To run the full routed workflow with targeted queries and additional tools:
 
