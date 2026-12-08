@@ -35,6 +35,8 @@ python3 -m mmmisinfo.video models
 The module commands then work from any working directory. Runtime skills are
 included in a regular package installation as well as an editable checkout.
 No Slurm launcher is required; run the same commands in the assigned environment.
+After updating an existing checkout, run `python -m pip install -e .` in its
+environment to install the article extraction dependency, Trafilatura.
 
 Set `SOCLAAS_BASE_URL` and `SOCLAAS_API_KEY` as environment variables, or copy
 `.env.example` to a private file, fill in the values, and set `SOCLAAS_ENV_FILE`
@@ -137,13 +139,41 @@ additional tools. The default budget is three requests per example; set
 `--max-tools 0` for routing without tools. ASR is offered only when ffmpeg is
 available and no transcript is supplied. OCR is offered when no text extraction is
 supplied. Tool failures are recorded as unavailable evidence. The prompts keep
-speech, visible text, and external sources separate. Search results are cached
-snippets, not full-page or reverse-image verification.
+speech, visible text, and external sources separate.
 
 `--with-search` retrieves one fixed query from the literal claim before any
 condition. It works without a router and requires `SERPER_API_KEY` on a cache
 miss. This differs from `--allow-search`, which lets the router formulate queries.
 Keep these experiments in separate output folders.
+
+Both search modes now read pages automatically. Each search returns up to five
+results and attempts to read the first three unique result URLs in search order.
+The reader extracts article text and selects up to three passages per page using
+query-word overlap. Passages are exact excerpts with source references and character
+offsets, each limited to 1,200 characters. If no query words match, opening context
+is returned with a zero match count. This ranking does not determine factual truth.
+The model receives passage text, source URLs, page titles and dates when available,
+and the original search snippets. It can cite references such as
+`fixed-search-source1-p1` or `tool1-source1-p1`.
+
+Page reading adds ordinary HTTP GET requests, with no additional model calls or
+API key. `--max-tools` counts router requests; each search request includes its
+page reads. `--with-search` includes page reading even with `--max-tools 0`.
+The reader accepts public HTTP(S) HTML or plain-text pages, checks redirects, and
+limits each response to 2 MB with a 15-second socket timeout. PDFs, browser-only
+pages, and blocked requests can fail. Failed or unread pages remain explicitly
+marked; only their search snippets remain available. A failed read is not evidence
+that a claim is false. Reverse-image search remains separate future work.
+
+Successful pages are cached by URL and extractor settings under `--cache-dir/pages`.
+The cache saves the downloaded body, complete extracted article text, final URL,
+fetch time, HTTP status, and extractor version. Query-specific passages are selected
+from that saved text on each use. Failed reads are saved for inspection and retried
+on the next request. `tool_traces[].pages` records cache paths, cache hits, and
+fetch/extraction errors. `tool_observations[].sources` shows the exact passages sent
+to the model. Summaries report `pages_read` and `page_errors` separately from
+classification and tool errors; these counts are source appearances, including
+cache hits, rather than unique network requests.
 
 Every condition saves its configuration, full API responses, tool requests and
 observations, final decision, timing, and summary. Progress accuracy and F1 use
@@ -178,11 +208,11 @@ See [the diagnostic rerun commands](../../reports/video_extension/diagnostic_rer
 ## Offline checks
 
 ```sh
-python3 -m unittest mmmisinfo.video.test_video -v
+python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages -v
 ```
 
 The checks cover input separation, source-group selection, frame order, unavailable
 tools, invalid intervals, free-form reports, all three conditions, saved errors,
-and resume guards.
+article extraction, page failures, passage selection, cache reuse, and resume guards.
 
 See [the short dataset and experiment summary](../../reports/video_extension/summary.md).

@@ -7,7 +7,7 @@ name = "mmmisinfo"
 version = "0.1.0"
 description = "Multimodal misinformation verification with fixed models and tools"
 requires-python = ">=3.10"
-dependencies = ["certifi", "opencv-python-headless", "Pillow", "tzdata"]
+dependencies = ["certifi", "opencv-python-headless", "Pillow", "tzdata", "trafilatura>=2.0,<3"]
 
 [tool.setuptools.packages.find]
 include = ["mmmisinfo*", "extraction"]

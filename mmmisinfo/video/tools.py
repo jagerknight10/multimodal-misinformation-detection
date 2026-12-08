@@ -3,7 +3,9 @@
 import json
 import shutil
 from pathlib import Path
+from urllib.parse import urldefrag
 
+from ..retrieval.pages import MAX_PAGES, cached_page, select_passages
 from ..retrieval.serper import cached_search, load_serper_api_key
 from .data import digest, file_digest, write_json
 from .media import sample_frames, transcribe_video
@@ -47,12 +49,37 @@ def available_tools(record, allow_search=False, allow_asr=False, allow_ocr=False
 
 def search_evidence(query, cache_root, reference):
     result, path, hit = cached_search(query, 'search', Path(cache_root) / 'search', load_serper_api_key())
+    sources, pages, seen = [], [], set()
+    for index, item in enumerate(result['response'].get('organic', [])[:5], 1):
+        source = {'reference': f'{reference}-source{index}',
+                  **{key: item.get(key, '') for key in ('title', 'link', 'snippet', 'date')},
+                  'read_status': 'not_read'}
+        sources.append(source)
+        url = urldefrag(source['link'])[0] if source['link'] else ''
+        if not url or url in seen or len(seen) >= MAX_PAGES:
+            continue
+        seen.add(url)
+        try:
+            page, page_path, page_hit = cached_page(url, Path(cache_root) / 'pages')
+            pages.append({'reference': source['reference'], 'cache_path': str(page_path),
+                          'cache_hit': page_hit,
+                          **{key: value for key, value in page.items() if key != 'text'}})
+            source.update({key: page[key] for key in ('read_status', 'final_url', 'retrieved_at_utc',
+                                                     'http_status', 'error', 'error_stage') if key in page})
+            if page['read_status'] == 'read':
+                source.update(page_title=page.get('title'), page_date=page.get('date'),
+                              passages=[{'reference': f"{source['reference']}-p{i}", **passage}
+                                        for i, passage in enumerate(select_passages(page['text'], query), 1)])
+        except Exception as exc:
+            source.update(read_status='failed', error=f'{type(exc).__name__}: {exc}'[:700],
+                          error_stage='page_read')
+            pages.append({'reference': source['reference'], 'url': url,
+                          'read_status': 'failed', 'error': source['error'], 'error_stage': 'page_read'})
     observation = {'reference': reference, 'tool': 'search',
-                   'sources': [{'reference': f'{reference}-source{i}',
-                                **{key: item.get(key, '') for key in ('title', 'link', 'snippet', 'date')}}
-                               for i, item in enumerate(result['response'].get('organic', [])[:5], 1)],
-                   'scope': 'Search snippets; pages were not read.'}
-    return observation, {'cache_path': str(path), 'cache_hit': hit, 'result': result}
+                   'query': query, 'sources': sources,
+                   'scope': 'Search snippets plus quoted passages from successfully read pages. '
+                            'Failed or unread pages provide snippets only. No passage match is not a contradiction.'}
+    return observation, {'cache_path': str(path), 'cache_hit': hit, 'result': result, 'pages': pages}
 
 
 def execute_tools(route, record, client, cache_root, asr_model):

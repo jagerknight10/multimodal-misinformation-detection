@@ -8,6 +8,7 @@ from pathlib import Path
 from ..benchmark.prompts import _read_skill, _skill_path, _skill_version, use_skill_version
 from ..benchmark.runner import RateLimiter
 from ..benchmark.soclaas import SoCLaaSClient, load_env_file
+from ..retrieval.pages import reader_settings
 from .client import PacedClient
 from .data import digest, file_digest, model_input, read_rows
 from .prompts import instructions, input_text, router_instructions
@@ -66,6 +67,10 @@ def summarize(records, rows):
             'errors': sum(bool(row.get('error')) for row in by_id.values()),
             'tool_errors': sum(bool(o.get('error')) for row in by_id.values()
                                for o in row.get('tool_observations', [])),
+            'pages_read': sum(source.get('read_status') == 'read' for row in by_id.values()
+                              for o in row.get('tool_observations', []) for source in o.get('sources', [])),
+            'page_errors': sum(source.get('read_status') == 'failed' for row in by_id.values()
+                               for o in row.get('tool_observations', []) for source in o.get('sources', [])),
             'accuracy': correct / len(scored) if scored else None,
             'macro_f1': sum(v['f1'] for v in per_class.values()) / 2 if scored else None,
             'full_manifest_accuracy': correct / len(records) if records else None,
@@ -98,7 +103,8 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
     code_paths = list(Path(__file__).parent.glob('*.py')) + [
         Path(__file__).parents[1] / 'benchmark' / 'prompts.py',
         Path(__file__).parents[1] / 'benchmark' / 'soclaas.py',
-        Path(__file__).parents[1] / 'retrieval' / 'serper.py']
+        Path(__file__).parents[1] / 'retrieval' / 'serper.py',
+        Path(__file__).parents[1] / 'retrieval' / 'pages.py']
     config = {'condition': condition, 'model': model, 'router_model': router_model,
               'manifest_hash': digest(records), 'media_hashes': media_hashes,
               'skill_version': _skill_version(),
@@ -110,6 +116,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                                  for path in code_paths},
               'allow_search': allow_search, 'allow_asr': allow_asr, 'allow_ocr': allow_ocr,
               'with_search': with_search,
+              'page_reader': reader_settings() if with_search or allow_search else None,
               'asr_model': asr_model, 'max_tools': max_tools, 'max_tokens': max_tokens,
               'temperature': 0, 'rpm': rpm}
     root = Path(output_dir)
@@ -130,6 +137,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                 'skill_version': _skill_version(),
                 'max_model_calls_per_sample': 2 + max_tools if condition == 'routed' else 1,
                 'fixed_search_queries_per_sample': 1 if with_search else 0,
+                'page_reader': config['page_reader'],
                 'available_tools': sorted(set(t for r in records for t in available_tools(
                     r, allow_search, allow_asr, allow_ocr)))}
     root.mkdir(parents=True, exist_ok=True)

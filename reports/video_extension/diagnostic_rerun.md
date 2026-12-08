@@ -4,6 +4,11 @@ The diagnostic uses the same two examples, `fakevv-00516` and `fakevv-00517`, fr
 the existing cluster manifest. Keep the original inputs and responses. Update the
 cluster checkout to include the corrections before running these commands. No
 Slurm launcher is needed; use the current compute allocation and environment.
+Install the new page-reader dependency in the active environment:
+
+```bash
+python -m pip install -e .
+```
 
 ## Repair the prepared inputs
 
@@ -45,16 +50,33 @@ a run, pass that path as `--output-dir`. Saved failures in an old run are not re
 Set a real `SERPER_API_KEY` in the existing private environment file, then run:
 
 ```bash
+for condition in baseline unified routed; do
+  python -m mmmisinfo.video run \
+    --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
+    --sample-id fakevv-00516 --sample-id fakevv-00517 \
+    --cache-dir "$VIDEO_CACHE" \
+    --condition "$condition" --skill-version v2 --with-search --max-tools 0 --rpm 2
+done
+```
+
+This performs one cached search query per claim, reads up to three unique result
+pages, and passes extracted passages to each condition. The zero router-tool budget
+keeps additional router requests disabled; the fixed search still reads pages.
+Shared cached search results and successful page snapshots are reused across modes.
+Failed reads can be retried and are reported as `page_errors`.
+
+To run the full routed workflow with targeted queries and additional tools:
+
+```bash
 python -m mmmisinfo.video run \
   --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
   --sample-id fakevv-00516 --sample-id fakevv-00517 \
   --cache-dir "$VIDEO_CACHE" \
-  --condition unified --skill-version v2 --with-search --rpm 2
+  --condition routed --skill-version v2 --allow-search --rpm 2
 ```
 
-This performs one cached search query per claim without a routing model. It is a
-separate experiment with additional evidence. It does not isolate a prompting
-change by itself. Search provides source snippets, not complete source articles.
+The default budget is three router tool requests. Each requested search includes
+page reading. This is a separate experiment because the router controls retrieval.
 
 ## Read the results
 
@@ -74,3 +96,9 @@ frame paths, and raw API replies. Read `decision` for the scored prediction and
 for the router choice and original reply. Per-finding format checks are removed;
 invalid final verdicts or missing reasons still produce an error. This change
 does not establish classification accuracy.
+
+For retrieval diagnosis, inspect `tool_observations[].sources`: `read_status`,
+`passages`, `final_url`, and any `error` or `error_stage`. `tool_traces[].pages`
+provides the full article cache path and downloaded body path. A page read can fail
+while classification still completes; check `pages_read` and `page_errors` as well
+as `errors` and `tool_errors`.

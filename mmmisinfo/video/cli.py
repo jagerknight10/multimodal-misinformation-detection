@@ -59,7 +59,8 @@ def parser():
     evaluate.add_argument('--skill-version', choices=['v1', 'v2'],
                           help='Skill bundle; defaults to MMMISINFO_SKILL_VERSION or v2')
     evaluate.add_argument('--sample-id', action='append', help='Run these exact IDs; repeat for several samples')
-    evaluate.add_argument('--with-search', action='store_true', help='Retrieve one fixed claim query before any condition')
+    evaluate.add_argument('--with-search', action='store_true',
+                          help='Search the claim and read result pages before any condition')
     evaluate.add_argument('--model', default='qwen3-vl:32b')
     evaluate.add_argument('--router-model')
     evaluate.add_argument('--cache-dir', type=Path, default=Path('data/video/cache'))

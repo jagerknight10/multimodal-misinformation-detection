@@ -45,7 +45,9 @@ cores and the aggregation/stopping routines in one verifier request.
 
 The code supports ordered frames, cached ASR and text reading, question-based
 routing, bounded tool execution, and resumable evaluation. The gateway receives up to four ordered contact sheets to fit its image limit.
-Search returns snippets; it does not yet read full pages or run reverse-image search. ASR requires ffmpeg.
+Search reads up to three result pages and supplies query-relevant quoted passages,
+alongside snippets. Page snapshots, extracted text, passages, and read failures are
+saved for inspection. Reverse-image search remains future work. ASR requires ffmpeg.
 Native video API requests and new video specialists remain later work.
 
 See [the command guide](../../mmmisinfo/video/README.md).
@@ -59,7 +61,10 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 69 offline tests pass after simplifying the video response parser. Both
+The 79 offline checks pass and cover the simplified response parser, article extraction,
+passage selection, failed page reads, cache reuse, and passage delivery in all
+three conditions. A live public article read also passed, including redirect
+handling, extraction, exact passage selection, and cache replay. Both
 previously rejected diagnostic replies parse without changing their predictions.
 This replay checks parsing only; it makes no new model calls. An earlier live
 FakeVV check completed routing, interval inspection, and classification through

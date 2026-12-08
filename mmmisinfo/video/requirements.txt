@@ -2,3 +2,4 @@ certifi
 opencv-python-headless
 Pillow
 tzdata
+trafilatura>=2.0,<3
