@@ -23,24 +23,13 @@ You receive still frames, not a playable video or an audio stream. Describe spee
 only when a transcript is supplied. Text that looks like subtitles remains visible
 text; do not claim to have heard it or to have checked the complete audio.'''
 
-DECISION = '''Return one JSON object, without a reasoning trace:
-{"verdict":"real or fake", "evidence_sufficiency":"sufficient or insufficient",
- "reason":"short decisive reason", "uncertainty":"unresolved point or none",
- "findings":[{"claim":"literal assertion", "status":"supports, contradicts, insufficient, or uncertain",
- "channel":"visual, on_screen_text, speech, or external",
- "evidence_refs":["supplied reference"], "observation":"specific fact or visible detail"}]}
-Use exact values from the alternatives. First assess support and contradiction;
-then give the required binary prediction. A fake prediction requires a stated
-contradiction to be evidence-based; a real prediction requires stated support.
-When neither is established, report evidence_sufficiency as insufficient and keep
-all unsupported findings insufficient or uncertain. The binary prediction is then
-a forced choice, not a verified conclusion. Do not justify it by claiming that
-missing footage, an omitted transcript detail, or an absent search result proves
-falsehood. Do not automatically choose real or fake when evidence is missing.
-If relevant material assertions are contradicted, explain the specific conflict;
-do not substitute a related topic or a generic scene for the asserted event.
-State when a binary decision remains uncertain. Do not output other task
-categories. Every evidence reference must exist in the supplied input.'''
+DECISION = '''Return one JSON object with these two required fields:
+{"verdict":"real or fake", "reason":"short reason with relevant supplied references"}
+Choose real or fake. Explain the decisive support or conflict and any material
+uncertainty in the reason. Missing footage, an omitted transcript detail, or an
+absent search result does not prove falsehood. Do not invent evidence.
+Use this final output format even if a skill shows a different example format.
+Do not include a reasoning trace.'''
 
 
 def instructions(condition, route=None):
@@ -68,19 +57,11 @@ def instructions(condition, route=None):
         raise ValueError('Only the routed condition accepts a route')
     sections.append(DECISION)
     if condition == 'routed':
-        sections.append('ROUTED FINDINGS CONTRACT:\n'
-                        'Add a "specialist" field to every item in findings, using its exact '
-                        'selected identifier. Return at least one compact finding for each '
-                        'selected specialist, including insufficient findings when needed. '
-                        'Do not attribute findings to unselected specialists. Aggregate these '
-                        'findings into the single top-level verdict; do not duplicate reports. '
-                        'In this JSON schema, claim is the material proposition being assessed, '
-                        'and status describes support or contradiction of that proposition, '
-                        'not whether a question was asked. State how an integrity finding '
-                        'affects the actual claim. '
-                        'If no specialist was selected, return an empty findings list and '
-                        'retain the unresolved uncertainty. The caller\'s JSON schema overrides '
-                        'the skill examples of text or task-category output.')
+        sections.append('Include a short report for each selected specialist in an additional '
+                        '"specialist_reports" field in the same JSON object. Use the '
+                        'specialist names to identify the reports. Report wording and structure '
+                        'are free. Then aggregate the reports into the final verdict and reason. '
+                        'If none was selected, state the evidence limits in the reason.')
     return '\n\n'.join(sections)
 
 
@@ -93,22 +74,17 @@ def router_instructions(available_tools, max_tools):
     }
     tool_details = '\n'.join(f'- {name}: {descriptions[name]}' for name in available_tools)
     return _read_skill('router') + '\n\n' + f'''Return one JSON object only:
-{{"visual_screen":"cue_found or no_clear_cue or uncertain", "visual_cue":"brief observation",
-"selected_skills":["exact check identifier"],
+{{"selected_skills":["exact check identifier"],
 "route_reasons":{{"selected identifier":"specific question"}},
-"unresolved_questions":["specific unresolved question"],
 "tool_requests":[{{"tool":"available tool", "question":"specific question",
-"evidence_need":"visual_detail, visible_text, spoken_content, or external_fact",
-"expected_observation":"what this tool could return to settle the question",
 "query":"search text only for search", "start_seconds":0, "end_seconds":1,
 "frame_index":0}}]}}
+You may add a brief visual screen or unresolved questions as notes.
 Available check identifiers: {', '.join(CHECKS)}.
 The only executable tools in this request are: {', '.join(available_tools) or 'none'}.
 {tool_details}
 No other tool may appear in tool_requests. State a missing capability in
 unresolved_questions rather than requesting an unavailable tool.
-Match evidence_need exactly: inspect_clip uses visual_detail, read_text uses
-visible_text, transcribe_audio uses spoken_content, and search uses external_fact.
 More frames cannot establish an administrative action or an event's factual truth
 without an observable cue. If search is unavailable, leave an external fact open;
 do not replace search with a frame request. Select an interval only when a specific
@@ -117,7 +93,7 @@ Request at most {max_tools} tools,
 at most one clip inspection, and at most one audio transcription. For inspect_clip,
 provide start_seconds and end_seconds. For read_text, provide a zero-based frame_index.
 For search, provide query. Omit fields that do not apply. Empty selected_skills is
-valid with an unresolved question. Each selected check needs a specific question.
+valid. Give each selected check a specific question.
 You receive no audio stream. Do not describe speech without a supplied transcript.
 If transcription is unavailable, leave spoken-content questions unresolved. A visual
 interval inspection cannot answer a spoken-content question.

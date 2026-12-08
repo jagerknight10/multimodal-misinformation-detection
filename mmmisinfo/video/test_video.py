@@ -13,15 +13,13 @@ from .data import load_fakevv, model_input, select_sources, repair_inputs, selec
 from .media import sample_frames
 from .prompts import input_text
 from .routing import parse_decision, validate_route
-from .runner import run, summarize, references_for
+from .runner import run, summarize
 from .tools import execute_tools
 
 
 def decision():
-    return {'verdict': 'fake', 'evidence_sufficiency': 'sufficient',
-            'reason': 'The supplied frame conflicts with the claimed colour.', 'uncertainty': 'none',
-            'findings': [{'claim': 'The square is blue', 'status': 'contradicts', 'channel': 'visual',
-                          'evidence_refs': ['frame1'], 'observation': 'The square is red.'}]}
+    return {'verdict': 'fake',
+            'reason': 'Frame1 shows a red square, which conflicts with the claimed blue colour.'}
 
 
 def route():
@@ -40,7 +38,7 @@ class FakeClient:
         result = self.replies.pop(0)
         if isinstance(result, Exception):
             raise result
-        return {'choices': [{'message': {'content': json.dumps(result)}}]}
+        return {'choices': [{'message': {'content': result if isinstance(result, str) else json.dumps(result)}}]}
     text_from_chat_response = staticmethod(SoCLaaSClient.text_from_chat_response)
 
 
@@ -102,11 +100,9 @@ class VideoTests(unittest.TestCase):
         for record in selected:
             self.assertEqual(sum(r['source_video_id'] == record['source_video_id'] for r in selected), 2)
 
-    def test_route_requires_question_and_available_tools(self):
-        result = route()
-        result['route_reasons'] = {}
+    def test_route_rejects_unknown_specialists_and_unavailable_tools(self):
         with self.assertRaises(ValueError):
-            validate_route(json.dumps(result), [], self.record)
+            validate_route(json.dumps({'selected_skills': ['unknown']}), [], self.record)
         result = route()
         result['tool_requests'] = [{'tool': 'search', 'question': 'Which colour?', 'query': 'colour'}]
         with self.assertRaises(ValueError):
@@ -132,24 +128,22 @@ class VideoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_route(json.dumps(result), ['read_text'], self.record, max_tools=3)
 
-    def test_decision_requires_real_observation_references(self):
-        result = decision()
-        result['findings'][0]['evidence_refs'] = ['invented-source']
-        with self.assertRaises(ValueError):
-            parse_decision(json.dumps(result), {'frame1'})
+    def test_minimal_and_fenced_decisions_are_accepted(self):
+        self.assertEqual(parse_decision(json.dumps(decision())), decision())
+        reply = dict(decision(), verdict=' FAKE ')
+        self.assertEqual(parse_decision('```json\n' + json.dumps(reply) + '\n```'), decision())
 
-    def test_a_frame_cannot_be_cited_as_observed_speech(self):
-        result = decision()
-        result['findings'][0]['channel'] = 'speech'
-        with self.assertRaisesRegex(ValueError, 'channel'):
-            parse_decision(json.dumps(result), {'frame1': {'visual', 'on_screen_text'}})
-        result['findings'][0]['evidence_refs'] = []
-        with self.assertRaises(ValueError):
-            parse_decision(json.dumps(result), {'frame1'})
+    def test_native_findings_do_not_reject_or_change_a_prediction(self):
+        # These two statuses caused the reported fakevv-00516/00517 failures.
+        for status in ('inconclusive', 'mismatch'):
+            with self.subTest(status=status):
+                reply = dict(decision(), evidence_sufficiency='sufficient', findings=[
+                    {'status': status, 'observation': 'The inset video is dark and indistinct.'}])
+                self.assertEqual(parse_decision(json.dumps(reply)), decision())
 
     def test_runner_executes_separate_route_and_decision_then_resumes(self):
         reply = decision()
-        reply['findings'][0]['specialist'] = 'Check_cross_modal_consistency'
+        reply['specialist_reports'] = {'Check_cross_modal_consistency': 'The square is red.'}
         client = FakeClient([route(), reply])
         options = dict(model=client.model, client=client, rpm=10000000, condition='routed', skill_version='v2')
         result = run([self.record], self.root / 'run', **options)
@@ -161,7 +155,10 @@ class VideoTests(unittest.TestCase):
         self.assertNotIn('## U1.', client.calls[1]['instructions'])
         self.assertNotIn('## T1.', client.calls[1]['instructions'])
         saved = json.loads((self.root / 'run' / 'routed.jsonl').read_text())
-        self.assertEqual(saved['decision']['findings'][0]['specialist'], 'Check_cross_modal_consistency')
+        self.assertEqual(saved['decision'], decision())
+        self.assertEqual(json.loads(saved['raw_response'])['specialist_reports'], reply['specialist_reports'])
+        self.assertEqual(saved['api_responses']['verifier'],
+                         {'choices': [{'message': {'content': saved['raw_response']}}]})
         self.assertEqual(saved['verifier_instructions'], client.calls[1]['instructions'])
         run([self.record], self.root / 'run', **options)
         self.assertEqual(len(client.calls), 2)
@@ -196,22 +193,34 @@ class VideoTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed'):
                 run([self.record], self.root / 'run', **options)
 
-    def test_routed_findings_cover_selected_specialists_only(self):
-        reply = decision()
-        reply['findings'][0]['specialist'] = 'Check_textual_factuality'
-        parsed = parse_decision(json.dumps(reply), {'frame1'}, ['Check_textual_factuality'])
-        self.assertEqual(parsed['verdict'], 'fake')
-        with self.assertRaisesRegex(ValueError, 'unselected'):
-            parse_decision(json.dumps(reply), {'frame1'}, ['Check_visual_manipulation'])
-        with self.assertRaisesRegex(ValueError, 'Every selected'):
-            parse_decision(json.dumps(reply), {'frame1'},
-                           ['Check_textual_factuality', 'Check_visual_manipulation'])
+    def test_routed_worker_accepts_zero_to_three_specialists(self):
+        from .prompts import CHECKS
+        for count in range(4):
+            with self.subTest(count=count):
+                selected = list(CHECKS[:count])
+                client = FakeClient([{'selected_skills': selected}, decision()])
+                result = run([self.record], self.root / f'route-{count}', model=client.model,
+                             client=client, condition='routed', skill_version='v2',
+                             max_tools=0, rpm=10000000)
+                self.assertEqual(result['errors'], 0)
+                self.assertEqual(result['accuracy'], 1)
+                self.assertEqual(len(client.calls), 2)
+                for name, marker in zip(CHECKS, ('## T1.', '## V1.', '## C1.')):
+                    self.assertEqual(marker in client.calls[1]['instructions'], name in selected)
 
-    def test_empty_route_has_no_invented_specialist_findings(self):
-        reply = decision()
-        reply.update(findings=[], evidence_sufficiency='insufficient', uncertainty='No check can resolve this claim.')
-        parsed = parse_decision(json.dumps(reply), {'frame1'}, [])
-        self.assertTrue(parsed['forced_choice'])
+    def test_three_conditions_use_the_same_final_output_contract(self):
+        from .prompts import DECISION
+        for condition in ('baseline', 'unified', 'routed'):
+            with self.subTest(condition=condition):
+                client = FakeClient(([route()] if condition == 'routed' else []) + [decision()])
+                result = run([self.record], self.root / condition, model=client.model,
+                             client=client, condition=condition, skill_version='v2',
+                             max_tools=0, rpm=10000000)
+                self.assertEqual(result['errors'], 0)
+                self.assertEqual(len(client.calls), 2 if condition == 'routed' else 1)
+                self.assertIn(DECISION, client.calls[-1]['instructions'])
+                saved = json.loads((self.root / condition / f'{condition}.jsonl').read_text())
+                self.assertEqual(saved['decision'], decision())
 
     def test_failure_is_saved_and_not_repeated(self):
         client = FakeClient([RuntimeError('test failure')])
@@ -250,42 +259,45 @@ class VideoTests(unittest.TestCase):
         self.assertIsNone(result['accuracy'])
         self.assertIsNone(result['macro_f1'])
 
-    def test_insufficient_fake_is_explicitly_an_unresolved_forced_choice(self):
-        result = decision()
-        result['evidence_sufficiency'] = 'insufficient'
-        result['uncertainty'] = 'External evidence is unavailable.'
-        result['findings'][0]['status'] = 'insufficient'
-        parsed = parse_decision(json.dumps(result), {'frame1'})
-        self.assertEqual(parsed['verdict'], 'fake')
-        self.assertEqual(parsed['verification_status'], 'unresolved')
-        self.assertTrue(parsed['forced_choice'])
+    def test_missing_or_ambiguous_final_decision_is_not_guessed(self):
+        for reply in ({'reason': 'Could be fake.'}, dict(decision(), verdict='real or fake'),
+                      dict(decision(), verdict=None), dict(decision(), reason=''),
+                      dict(decision(), reason=['report']), ['fake'], 'This seems fake.'):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                parse_decision(json.dumps(reply))
 
-    def test_sufficient_fake_needs_a_contradiction_not_merely_missing_support(self):
-        result = decision()
-        result['findings'][0]['status'] = 'insufficient'
-        with self.assertRaisesRegex(ValueError, 'supporting that decision'):
-            parse_decision(json.dumps(result), {'frame1'})
+    def test_report_format_is_not_checked(self):
+        for report in ('A compact report.', {'textual': 'Not established.'}, [], None):
+            self.assertEqual(parse_decision(json.dumps(dict(decision(), specialist_reports=report))), decision())
 
-    def test_evidence_based_decision_is_distinct_from_forced_choice(self):
-        parsed = parse_decision(json.dumps(decision()), {'frame1'})
-        self.assertEqual(parsed['verification_status'], 'evidence_based')
-        self.assertFalse(parsed['forced_choice'])
-
-    def test_external_fact_cannot_be_assigned_to_a_visual_interval_tool(self):
-        result = route()
-        result['tool_requests'] = [{'tool': 'inspect_clip', 'question': 'Was the airspace closed?',
-                                   'evidence_need': 'external_fact',
-                                   'expected_observation': 'An official closure notice.',
-                                   'start_seconds': 0, 'end_seconds': 1}]
-        with self.assertRaisesRegex(ValueError, 'evidence type'):
-            validate_route(json.dumps(result), ['inspect_clip'], self.record)
+    def test_route_notes_are_optional_and_do_not_control_dispatch(self):
+        result = validate_route(json.dumps({'selected_skills': [], 'visual_screen': 'limited visibility',
+                                            'verdict': 'fake'}), [], self.record)
+        self.assertEqual(result['tool_requests'], [])
+        self.assertNotIn('verdict', result)
 
     def test_valid_visual_request_is_accepted(self):
         result = route()
         result['tool_requests'] = [{'tool': 'inspect_clip', 'question': 'Which colour appears?',
-                                   'evidence_need': 'visual_detail', 'expected_observation': 'The object colour.',
                                    'start_seconds': 0, 'end_seconds': 1}]
         self.assertEqual(len(validate_route(json.dumps(result), ['inspect_clip'], self.record)['tool_requests']), 1)
+
+    def test_tool_arguments_are_checked_without_report_metadata(self):
+        for request in ({'tool': 'read_text', 'frame_index': -1},
+                        {'tool': 'read_text', 'frame_index': 1},
+                        {'tool': 'read_text', 'frame_index': True},
+                        {'tool': 'search'}, {'tool': 'search', 'query': ' '}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                validate_route(json.dumps({'selected_skills': [], 'tool_requests': [request]}),
+                               ['read_text', 'search'], self.record)
+        minimal = {'selected_skills': [], 'tool_requests': [{'tool': 'search', 'query': 'colour'}]}
+        selected = validate_route(json.dumps(minimal), ['search'], self.record)
+        observation = {'reference': 'tool1', 'tool': 'search', 'sources': []}
+        with patch('mmmisinfo.video.tools.search_evidence', return_value=(observation, {})) as search:
+            observations, frames, _ = execute_tools(selected, self.record, None, self.root, 'asr')
+        self.assertEqual(search.call_args.args[0], 'colour')
+        self.assertNotIn('error', observations[0])
+        self.assertEqual(frames, [])
 
     def test_unified_default_makes_one_call_and_fixed_retrieval_does_not_need_router(self):
         client = FakeClient([decision()])
@@ -328,12 +340,6 @@ class VideoTests(unittest.TestCase):
         self.assertEqual([r['sample_id'] for r in select_samples(records, ['two', 'one'])], ['two', 'one'])
         with self.assertRaises(ValueError):
             select_samples(records, ['absent'])
-
-    def test_empty_search_and_empty_speech_are_not_citable_sources(self):
-        record = dict(self.record, transcript={'reference': 'audio1', 'text': ''})
-        refs = references_for(record, [{'reference': 'empty-search', 'tool': 'search', 'sources': []}], record['frames'])
-        self.assertNotIn('audio1', refs)
-        self.assertNotIn('empty-search', refs)
 
     def test_repair_command_preserves_old_file_and_does_not_call_models(self):
         from .cli import main

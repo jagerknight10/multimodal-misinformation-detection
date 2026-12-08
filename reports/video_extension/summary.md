@@ -32,7 +32,7 @@ selecting a subset. Preserve all official rows for the released-set score.
 3. Compare a no-skill baseline, the v2 unified workflow, and a separate router
    followed by selected v2 specialists and aggregation on the same prepared inputs.
 4. Let the router request an interval inspection, text reading, transcription, or
-   search when the corresponding tool is enabled. Each request needs a question.
+   search when the corresponding tool is enabled. Ask a specific question for each tool.
 5. Report accuracy, fake precision/recall/F1, macro-F1, completion, errors, and raw
    responses. Compare with paper scores only after confirming the test cohort.
 
@@ -59,7 +59,9 @@ Sources: [Fact-R1](https://arxiv.org/html/2505.16836v3),
 
 ## Validation
 
-The 70 offline tests pass after the v2 integration. An earlier live
+The 69 offline tests pass after simplifying the video response parser. Both
+previously rejected diagnostic replies parse without changing their predictions.
+This replay checks parsing only; it makes no new model calls. An earlier live
 FakeVV check completed routing, interval inspection, and classification through
 SoCLaaS; that check preceded the corrections. The transcription endpoint also
 accepted a one-second WAV request. These checks verify operation, not performance.
@@ -67,6 +69,8 @@ The corrected method must be rerun on the cluster samples before assessing accur
 
 V2 is now the default skill bundle, with an explicit `--skill-version` override.
 The unified condition is the default. Fixed claim retrieval is available to
-every condition, independently of routing. Unresolved binary predictions are
-explicit forced choices rather than verified conclusions. Progress scores exclude
-pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).
+every condition, independently of routing. All three conditions use a final JSON
+object with `verdict` and `reason`. Routed specialist reports have no fixed internal
+schema. The code keeps raw replies and does not grade report fields or change
+predictions. Tool availability, budgets, and media bounds remain checked.
+Progress scores exclude pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).

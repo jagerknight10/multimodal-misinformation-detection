@@ -60,7 +60,7 @@ def execute_tools(route, record, client, cache_root, asr_model):
     for index, request in enumerate(route['tool_requests'], 1):
         reference = f'tool{index}'
         name = request['tool']
-        observation = {'reference': reference, 'tool': name, 'question': request['question']}
+        observation = {'reference': reference, 'tool': name, 'question': request.get('question', '')}
         try:
             if name == 'inspect_clip':
                 frames, _ = sample_frames(record['video_path'], cache_root, count=4,

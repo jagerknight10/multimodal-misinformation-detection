@@ -15,25 +15,6 @@ from .routing import parse_decision, validate_route
 from .tools import available_tools, execute_tools, search_evidence
 
 
-def references_for(record, observations, frames):
-    refs = {frame['reference']: {'visual', 'on_screen_text'} for frame in frames}
-    for name in ('transcript', 'ocr'):
-        if record.get(name) and record[name].get('text', '').strip():
-            refs[record[name]['reference']] = {'speech'} if name == 'transcript' else {'on_screen_text'}
-    refs.update({item['reference']: {'external'} for item in record.get('evidence', [])})
-    for observation in observations:
-        if not observation.get('error'):
-            channels = {'inspect_clip': {'visual', 'on_screen_text'}, 'read_text': {'on_screen_text'},
-                        'transcribe_audio': {'speech'}, 'search': {'external'}}
-            # A search response is a container, not a source. Empty searches and
-            # empty transcripts must never become citable evidence.
-            if observation['tool'] != 'search' and (observation.get('text', '').strip()
-                                                     or observation.get('frames')):
-                refs[observation['reference']] = channels[observation['tool']]
-            refs.update({source['reference']: {'external'} for source in observation.get('sources', [])})
-    return refs
-
-
 def validate_records(records):
     if not records:
         raise ValueError('Input manifest is empty')
@@ -80,9 +61,8 @@ def summarize(records, rows):
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         per_class[value] = {'precision': precision, 'recall': recall, 'f1': f1}
     correct = sum(a == b for a, b in scored)
-    unresolved = sum(row.get('decision', {}).get('forced_choice', False) for row in by_id.values())
     return {'examples': len(records), 'completed': len(by_id), 'pending': len(records) - len(by_id),
-            'complete': len(by_id) == len(records), 'unresolved_decisions': unresolved,
+            'complete': len(by_id) == len(records),
             'errors': sum(bool(row.get('error')) for row in by_id.values()),
             'tool_errors': sum(bool(o.get('error')) for row in by_id.values()
                                for o in row.get('tool_observations', [])),
@@ -205,9 +185,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                                      saved['verifier_instructions'], max_tokens=max_tokens)
             saved['api_responses']['verifier'] = reply
             saved['raw_response'] = base.text_from_chat_response(reply)
-            saved['decision'] = parse_decision(
-                saved['raw_response'], references_for(record, observations, frames),
-                selected_skills=route['selected_skills'] if condition == 'routed' else None)
+            saved['decision'] = parse_decision(saved['raw_response'])
         except Exception as exc:
             saved['error'] = f'{type(exc).__name__}: {exc}'[:1500]
         saved['runtime_seconds'] = round(time.monotonic() - started, 3)
@@ -217,6 +195,5 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
         result = summarize(records, prior)
         (root / f'{condition}_summary.json').write_text(json.dumps(result, indent=2))
         print(f"{condition}: {result['completed']}/{len(records)} {record['sample_id']} "
-              f"{saved['decision'].get('verdict') or saved['error']} "
-              f"{saved['decision'].get('verification_status', '')}", flush=True)
+              f"{saved['decision'].get('verdict') or saved['error']}", flush=True)
     return summarize(records, prior)

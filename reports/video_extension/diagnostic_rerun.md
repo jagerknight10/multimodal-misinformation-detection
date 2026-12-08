@@ -26,7 +26,7 @@ for condition in baseline unified routed; do
   python -m mmmisinfo.video run \
     --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
     --sample-id fakevv-00516 --sample-id fakevv-00517 \
-    --output-dir "${VIDEO_RESULTS}_diagnostic_v2_no_tools" \
+    --output-dir "${VIDEO_RESULTS}_diagnostic_v2_simple_no_tools" \
     --cache-dir "$VIDEO_CACHE" \
     --condition "$condition" --skill-version v2 --max-tools 0 --rpm 2
 done
@@ -38,6 +38,8 @@ the same existing prepared media, ASR, and visible text. Extra tools are disable
 for this comparison. Routed execution loads only the selected v2 specialist cores
 plus aggregation, while unified execution loads the full unified core. To test
 additional frame inspection, remove `--max-tools 0` and use a new output folder.
+Use this new folder even if the previous run saved only format errors. Saved
+failures in an old run are not retried.
 
 ## Check whether external evidence resolves the factual question
 
@@ -47,7 +49,7 @@ Set a real `SERPER_API_KEY` in the existing private environment file, then run:
 python -m mmmisinfo.video run \
   --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
   --sample-id fakevv-00516 --sample-id fakevv-00517 \
-  --output-dir "${VIDEO_RESULTS}_diagnostic_v2_search" \
+  --output-dir "${VIDEO_RESULTS}_diagnostic_v2_simple_search" \
   --cache-dir "$VIDEO_CACHE" \
   --condition unified --skill-version v2 --with-search --rpm 2
 ```
@@ -60,16 +62,17 @@ change by itself. Search provides source snippets, not complete source articles.
 
 The summaries report accuracy and F1 on completed examples. Saved API or format
 failures count as incorrect; pending examples do not. `full_manifest_accuracy`
-shows the older denominator explicitly. `unresolved_decisions` counts predictions
-that remain forced choices; they still count toward classification accuracy.
+shows the older denominator explicitly.
 
-A sufficient fake decision must include a contradiction finding. A sufficient
-real decision must include support. An insufficient decision must state what is
-unresolved. The validator checks consistency and evidence references; it cannot
-prove a source is relevant or a model observation is correct. Empty search results
-and absent speech cannot be cited as positive evidence.
+All three conditions return a small JSON object with `verdict` (`real` or `fake`)
+and `reason`. The reason must state important evidence limits. Routed replies also
+request short specialist reports, with no fixed internal structure. Reports do
+not need status enums, sufficiency fields, or evidence-channel fields to be scored.
+The parser reads the final verdict and reason without changing the prediction.
 
-The new responses retain exact text inputs, tool observations, extra frame paths,
-and raw API responses for case review. A visual-only tool request must state a
-visual evidence need. An external fact must use search when available or remain
-unresolved. These changes do not guarantee a correct binary prediction.
+Each result keeps the exact prompts, instructions, tool observations, additional
+frame paths, and raw API replies. Read `decision` for the scored prediction and
+`raw_response` for the full verifier reply. Read `route` and `api_responses.router`
+for the router choice and original reply. Per-finding format checks are removed;
+invalid final verdicts or missing reasons still produce an error. This change
+does not establish classification accuracy.

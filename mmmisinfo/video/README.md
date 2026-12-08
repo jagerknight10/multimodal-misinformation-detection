@@ -10,14 +10,15 @@ skill text. The command-line argument overrides `MMMISINFO_SKILL_VERSION`.
 
 | Condition | Instructions sent to the verifier |
 |---|---|
-| `baseline` | Common task and JSON contract; no extracted skill |
+| `baseline` | Common task and final verdict/reason format; no extracted skill |
 | `unified` | Common contract plus the complete `mm-unified` core |
 | `routed` | Common contract plus only selected textual/visual/cross-modal cores, then U5/U6 aggregation and stopping |
 
 Routed execution uses two model requests: router, then a verifier that runs all
 selected specialist instructions and aggregates their findings. It does not send
-the complete unified skill to the routed verifier. Each finding must identify its
-selected specialist; missing or unselected specialist findings are format errors.
+the complete unified skill to the routed verifier. The router can select zero to
+three specialists. Specialist reports use free-form text or JSON; the code does
+not check their internal structure.
 Only core skill text is loaded. Development examples and provenance records stay
 outside the API prompts.
 
@@ -132,9 +133,9 @@ available. `--allow-search`, `--allow-asr`, and `--allow-ocr` explicitly expose
 additional tools. The default budget is three requests per example; set
 `--max-tools 0` for routing without tools. ASR is offered only when ffmpeg is
 available and no transcript is supplied. OCR is offered when no text extraction is
-supplied. Tool failures are recorded as unavailable evidence. A finding must cite a source
-that provides its stated channel: frames cannot be cited as observed speech. Search results are
-cached snippets, not full-page or reverse-image verification.
+supplied. Tool failures are recorded as unavailable evidence. The prompts keep
+speech, visible text, and external sources separate. Search results are cached
+snippets, not full-page or reverse-image verification.
 
 `--with-search` retrieves one fixed query from the literal claim before any
 condition. It works without a router and requires `SERPER_API_KEY` on a cache
@@ -147,13 +148,23 @@ completed examples only; saved errors count as incorrect and pending examples ar
 excluded. `full_manifest_accuracy` retains the full-manifest denominator. `complete`
 indicates whether every selected example has a saved result.
 
-Every parsed decision records `verification_status` and `forced_choice`. A binary
-prediction with insufficient evidence remains `unresolved`; it is still scored
-against the dataset decision. A sufficient fake decision needs a contradiction
-finding, while a sufficient real decision needs a support finding. These checks
-validate the stated evidence contract, not the truth of each model observation.
-API/format failures and tool failures are reported separately. The exact text
-inputs and additional inspection-frame paths are saved for review.
+Every condition uses the same small final JSON object:
+
+```json
+{"verdict": "fake", "reason": "Frame1 shows a red square; the claim says blue."}
+```
+
+Only a `real` or `fake` verdict and a non-empty reason are required. Uncertainty
+belongs in the reason. Routed replies also request a `specialist_reports` field;
+its format is free and is not required for scoring. The normalized `decision`
+contains only `verdict` and `reason`. The full reply, including any reports, stays
+in `raw_response` and `api_responses.verifier`.
+
+The code does not grade findings, evidence sufficiency, citations, or report
+coverage. It does not change a model prediction to fit a report. Unknown skills,
+unavailable tools, tool budgets, frame indices, and video intervals are still
+checked before dispatch. API/format failures and tool failures are reported
+separately. The exact text inputs and additional frame paths are saved for review.
 
 Use repeated `--sample-id` options to run exact diagnostic examples. For prepared
 inputs affected by the earlier parser, `repair-inputs` repairs the claim without
@@ -168,6 +179,7 @@ python3 -m unittest mmmisinfo.video.test_video -v
 ```
 
 The checks cover input separation, source-group selection, frame order, unavailable
-tools, invalid intervals, evidence references, saved errors, and resume guards.
+tools, invalid intervals, free-form reports, all three conditions, saved errors,
+and resume guards.
 
 See [the short dataset and experiment summary](../../reports/video_extension/summary.md).
