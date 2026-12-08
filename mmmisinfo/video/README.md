@@ -102,7 +102,7 @@ First check local inputs without model calls:
 ```sh
 python3 -m mmmisinfo.video run \
   --manifest data/video/FakeVV/prepared.jsonl \
-  --output-dir results/video/fakevv_pilot --condition routed --dry-run
+  --condition routed --dry-run
 ```
 
 Then run one condition at a time:
@@ -110,18 +110,21 @@ Then run one condition at a time:
 ```sh
 python3 -m mmmisinfo.video run \
   --manifest data/video/FakeVV/prepared.jsonl \
-  --output-dir results/video/fakevv_pilot --condition baseline
+  --condition baseline
 python3 -m mmmisinfo.video run \
   --manifest data/video/FakeVV/prepared.jsonl \
-  --output-dir results/video/fakevv_pilot --condition unified
+  --condition unified
 python3 -m mmmisinfo.video run \
   --manifest data/video/FakeVV/prepared.jsonl \
-  --output-dir results/video/fakevv_pilot --condition routed
+  --condition routed
 ```
 
 The default model is `qwen3-vl:32b`. Use `--model` and optional `--router-model`
-to select other models. Use `--max-new-samples 2` for an initial API check. Run the
-same command again to continue. Saved errors are terminal and count as incorrect.
+to select other models. Use `--max-new-samples 2` for an initial API check.
+Each command creates a run ID from the current local date and time, including
+microseconds, and prints its results path under `results/video`. No output variable
+is needed. To continue a run, repeat the command with `--output-dir` set to the
+printed path. Saved errors are terminal and count as incorrect.
 The runner refuses to mix changed inputs, media, code, skills, or model settings
 in an existing condition. Use a new output folder after a method change.
 Run configurations record the skill version and hashes for all five skills, so a

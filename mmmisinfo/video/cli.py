@@ -5,6 +5,7 @@ import copy
 import json
 import ssl
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import certifi
@@ -52,7 +53,8 @@ def parser():
     prepare.add_argument('--rpm', type=float, default=2)
     evaluate = commands.add_parser('run', help='Run or resume a condition with terminal saved errors')
     evaluate.add_argument('--manifest', type=Path, required=True)
-    evaluate.add_argument('--output-dir', type=Path, required=True)
+    evaluate.add_argument('--output-dir', type=Path,
+                          help='Results folder; defaults to results/video/<current-time>')
     evaluate.add_argument('--condition', choices=['baseline', 'unified', 'routed'], default='unified')
     evaluate.add_argument('--skill-version', choices=['v1', 'v2'],
                           help='Skill bundle; defaults to MMMISINFO_SKILL_VERSION or v2')
@@ -165,7 +167,9 @@ def main(argv=None):
         print(json.dumps(audit(records), indent=2))
     elif args.command == 'run':
         records = select_samples(read_rows(args.manifest), args.sample_id)
-        result = run(records, args.output_dir, args.condition, args.model,
+        output_dir = args.output_dir or Path('results/video') / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        print(f'Results directory: {output_dir.resolve()}', flush=True)
+        result = run(records, output_dir, args.condition, args.model,
                      args.router_model, args.cache_dir, args.allow_search, args.allow_asr,
                      args.allow_ocr, args.asr_model, args.max_tools, args.rpm,
                      args.max_output_tokens, args.max_new_samples, dry_run=args.dry_run,

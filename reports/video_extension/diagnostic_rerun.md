@@ -26,7 +26,6 @@ for condition in baseline unified routed; do
   python -m mmmisinfo.video run \
     --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
     --sample-id fakevv-00516 --sample-id fakevv-00517 \
-    --output-dir "${VIDEO_RESULTS}_diagnostic_v2_simple_no_tools" \
     --cache-dir "$VIDEO_CACHE" \
     --condition "$condition" --skill-version v2 --max-tools 0 --rpm 2
 done
@@ -37,9 +36,9 @@ a denominator of two. Routing remains an optional comparison. All conditions use
 the same existing prepared media, ASR, and visible text. Extra tools are disabled
 for this comparison. Routed execution loads only the selected v2 specialist cores
 plus aggregation, while unified execution loads the full unified core. To test
-additional frame inspection, remove `--max-tools 0` and use a new output folder.
-Use this new folder even if the previous run saved only format errors. Saved
-failures in an old run are not retried.
+additional frame inspection, remove `--max-tools 0`. Each command generates a run
+ID from the current local date and time and prints the results path. To continue
+a run, pass that path as `--output-dir`. Saved failures in an old run are not retried.
 
 ## Check whether external evidence resolves the factual question
 
@@ -49,7 +48,6 @@ Set a real `SERPER_API_KEY` in the existing private environment file, then run:
 python -m mmmisinfo.video run \
   --manifest "$VIDEO_DATA/prepared_fixed.jsonl" \
   --sample-id fakevv-00516 --sample-id fakevv-00517 \
-  --output-dir "${VIDEO_RESULTS}_diagnostic_v2_simple_search" \
   --cache-dir "$VIDEO_CACHE" \
   --condition unified --skill-version v2 --with-search --rpm 2
 ```
