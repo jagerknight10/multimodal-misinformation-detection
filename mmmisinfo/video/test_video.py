@@ -222,14 +222,57 @@ class VideoTests(unittest.TestCase):
                 saved = json.loads((self.root / condition / f'{condition}.jsonl').read_text())
                 self.assertEqual(saved['decision'], decision())
 
-    def test_failure_is_saved_and_not_repeated(self):
-        client = FakeClient([RuntimeError('test failure')])
+    def test_failure_is_saved_then_retried_once_on_restart(self):
+        client = FakeClient([RuntimeError('test failure'), decision()])
         options = dict(model=client.model, client=client, condition='baseline', rpm=10000000)
         result = run([self.record], self.root / 'run', **options)
         self.assertEqual(result['accuracy'], 0)
         self.assertEqual(result['errors'], 1)
-        run([self.record], self.root / 'run', **options)
         self.assertEqual(len(client.calls), 1)
+        self.assertEqual(result['completed'], 0)
+        self.assertEqual(result['pending'], 1)
+        self.assertFalse(result['complete'])
+        result = run([self.record], self.root / 'run', **options)
+        self.assertEqual(result['errors'], 0)
+        self.assertEqual(result['completed'], 1)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['accuracy'], 1)
+        self.assertEqual(result['attempts'], 2)
+        history = [json.loads(line) for line in (self.root / 'run' / 'baseline.jsonl').read_text().splitlines()]
+        self.assertEqual([r['attempt'] for r in history], [1, 2])
+        self.assertEqual(history[0]['error'], 'RuntimeError: test failure')
+        run([self.record], self.root / 'run', **options)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_failed_sample_does_not_block_later_samples_and_success_is_not_repeated(self):
+        records = [self.record, dict(self.record, sample_id='two')]
+        client = FakeClient([RuntimeError('offline'), decision(), decision()])
+        options = dict(model=client.model, client=client, condition='baseline', rpm=10000000)
+        result = run(records, self.root / 'run', **options)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(result['completed'], 1)
+        self.assertEqual(result['attempted'], 2)
+        self.assertEqual(result['pending'], 1)
+        self.assertEqual(result['accuracy'], 0.5)
+        result = run(records, self.root / 'run', **options)
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(result['completed'], 2)
+        self.assertEqual(result['accuracy'], 1)
+        history = [json.loads(line) for line in (self.root / 'run' / 'baseline.jsonl').read_text().splitlines()]
+        self.assertEqual([r['sample_id'] for r in history], ['one', 'two', 'one'])
+
+    def test_invalid_response_is_retried_but_valid_wrong_prediction_is_not(self):
+        client = FakeClient([{'verdict': 'unknown', 'reason': 'Invalid answer'},
+                             {'verdict': 'real', 'reason': 'A valid but incorrect prediction.'}])
+        options = dict(model=client.model, client=client, condition='unified', rpm=10000000)
+        first = run([self.record], self.root / 'run', **options)
+        self.assertEqual(first['errors'], 1)
+        second = run([self.record], self.root / 'run', **options)
+        self.assertTrue(second['complete'])
+        self.assertEqual(second['errors'], 0)
+        self.assertEqual(second['accuracy'], 0)
+        run([self.record], self.root / 'run', **options)
+        self.assertEqual(len(client.calls), 2)
 
     def test_dry_run_does_not_construct_a_client(self):
         with patch('mmmisinfo.video.runner.SoCLaaSClient', side_effect=AssertionError('No API')):

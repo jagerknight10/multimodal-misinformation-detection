@@ -4,6 +4,7 @@ import copy
 import json
 import re
 import time
+from collections import Counter
 from pathlib import Path
 
 from ..benchmark.prompts import _read_skill, _skill_path, _skill_version, use_skill_version
@@ -11,7 +12,7 @@ from ..benchmark.runner import RateLimiter
 from ..benchmark.soclaas import SoCLaaSClient, load_env_file
 from ..retrieval.pages import reader_settings
 from .client import PacedClient
-from .data import digest, file_digest, model_input, read_rows
+from .data import digest, file_digest, model_input, read_rows, write_json
 from .prompts import instructions, input_text, router_instructions
 from .routing import parse_decision, validate_route
 from .tools import available_tools, execute_tools, search_evidence
@@ -55,10 +56,19 @@ def validate_records(records):
     return hashes
 
 
+def successful(row):
+    """A valid prediction is complete even when it disagrees with the dataset."""
+    return not row.get('error') and row.get('decision', {}).get('verdict') in ('real', 'fake')
+
+
 def summarize(records, rows):
     by_id = {row['sample_id']: row for row in rows}
-    scored = [(r['expected_verdict'], by_id.get(r['sample_id'], {}).get('decision', {}).get('verdict'))
-              for r in records if r['sample_id'] in by_id]
+    scored = []
+    for record in records:
+        row = by_id.get(record['sample_id'])
+        if row is not None:
+            predicted = row['decision']['verdict'] if successful(row) else None
+            scored.append((record['expected_verdict'], predicted))
     per_class = {}
     for value in ('real', 'fake'):
         tp = sum(expected == value and predicted == value for expected, predicted in scored)
@@ -69,9 +79,11 @@ def summarize(records, rows):
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         per_class[value] = {'precision': precision, 'recall': recall, 'f1': f1}
     correct = sum(a == b for a, b in scored)
-    return {'examples': len(records), 'completed': len(by_id), 'pending': len(records) - len(by_id),
-            'complete': len(by_id) == len(records),
-            'errors': sum(bool(row.get('error')) for row in by_id.values()),
+    completed = sum(successful(row) for row in by_id.values())
+    return {'examples': len(records), 'attempted': len(by_id), 'attempts': len(rows),
+            'completed': completed, 'pending': len(records) - completed,
+            'unattempted': len(records) - len(by_id), 'complete': completed == len(records),
+            'errors': sum(not successful(row) for row in by_id.values()),
             'tool_errors': sum(bool(o.get('error')) for row in by_id.values()
                                for o in row.get('tool_observations', [])),
             'pages_read': sum(source.get('read_status') == 'read' for row in by_id.values()
@@ -82,7 +94,8 @@ def summarize(records, rows):
             'macro_f1': sum(v['f1'] for v in per_class.values()) / 2 if scored else None,
             'full_manifest_accuracy': correct / len(records) if records else None,
             'per_class': per_class,
-            'scoring': 'Completed examples only; saved errors count as incorrect. Pending examples are excluded.'}
+            'scoring': 'Latest result per attempted example; failed attempts count as incorrect until retried. '
+                       'Unattempted examples are excluded.'}
 
 
 def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_model=None,
@@ -139,8 +152,10 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
     current_ids = {r['sample_id'] for r in records}
     if any(r['sample_id'] not in current_ids for r in prior):
         raise ValueError('Saved responses contain unknown samples')
-    done = {row['sample_id'] for row in prior}
+    latest = {row['sample_id']: row for row in prior}
+    done = {sample_id for sample_id, row in latest.items() if successful(row)}
     pending = [r for r in records if r['sample_id'] not in done]
+    attempts = Counter(row['sample_id'] for row in prior)
     if dry_run:
         return {'examples': len(records), 'pending': len(pending), 'condition': condition,
                 'skill_version': _skill_version(),
@@ -151,9 +166,11 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
                 'available_tools': sorted(set(t for r in records for t in available_tools(
                     r, allow_search, allow_asr, allow_ocr)))}
     root.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(config, indent=2))
+    write_json(config_path, config)
     if not pending:
-        return summarize(records, prior)
+        result = summarize(records, prior)
+        write_json(root / f'{condition}_summary.json', result)
+        return result
     base = client or SoCLaaSClient(model=model, max_retries=0, timeout=180)
     router = router_client or (base if router_model == model else SoCLaaSClient(
         model=router_model, max_retries=0, timeout=180))
@@ -164,6 +181,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
     base, router = PacedClient(base, limiter), PacedClient(router, limiter)
     for record in pending[:max_new_samples]:
         saved = {'sample_id': record['sample_id'], 'source_video_id': record['source_video_id'],
+                 'attempt': attempts[record['sample_id']] + 1,
                  'expected_verdict': record['expected_verdict'], 'model': model,
                  'skill_version': _skill_version(),
                  'condition': condition, 'input_hash': digest(model_input(record)),
@@ -215,8 +233,10 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
         with output.open('a') as stream:
             stream.write(json.dumps(saved, ensure_ascii=False) + '\n')
         prior.append(saved)
+        attempts[record['sample_id']] += 1
         result = summarize(records, prior)
-        (root / f'{condition}_summary.json').write_text(json.dumps(result, indent=2))
-        print(f"{condition}: {result['completed']}/{len(records)} {record['sample_id']} "
+        write_json(root / f'{condition}_summary.json', result)
+        print(f"{condition}: {result['completed']}/{len(records)} completed {record['sample_id']} "
+              f"attempt {saved['attempt']} "
               f"{saved['decision'].get('verdict') or saved['error']}", flush=True)
     return summarize(records, prior)

@@ -126,7 +126,10 @@ to select other models. Use `--max-new-samples 2` for an initial API check.
 Each command creates a run ID from the current local date and time, including
 microseconds, and prints its results path under `results/video`. No output variable
 is needed. To continue a run, repeat the command with `--output-dir` set to the
-printed path. Saved errors are terminal and count as incorrect.
+printed path. A failed classification is saved and the run continues. Repeating
+the command retries each failed sample once, alongside unattempted samples, while
+successful predictions are reused even when they disagree with the dataset decision.
+Each JSONL row records an attempt; earlier failures remain available for diagnosis.
 The runner refuses to mix changed inputs, media, code, skills, or model settings
 in an existing condition. Use a new output folder after a method change.
 Run configurations record the skill version and hashes for all five skills, so a
@@ -181,9 +184,13 @@ cache hits, rather than unique network requests.
 
 Every condition saves its configuration, full API responses, tool requests and
 observations, final decision, timing, and summary. Progress accuracy and F1 use
-completed examples only; saved errors count as incorrect and pending examples are
-excluded. `full_manifest_accuracy` retains the full-manifest denominator. `complete`
-indicates whether every selected example has a saved result.
+the latest result per attempted example. A latest failed attempt counts as incorrect
+until successfully retried; unattempted examples are excluded. A retry replaces
+the earlier attempt in the summary, without double counting. `completed` counts
+successful classifications, `pending` includes failures and unattempted examples,
+and `attempts` counts all saved attempts. `full_manifest_accuracy` retains the
+full-manifest denominator. `complete` is true only when every selected example has
+a valid decision. Repeat with the same output directory to retry failures.
 
 Every condition uses the same small final JSON object:
 
@@ -309,8 +316,9 @@ external evidence. Saved rows identify `evidence_source` as `frozen`.
 This comparison needs 4,000 classification calls, about 33 hours at 2 RPM plus
 request overhead. ASR and OCR preparation add up to 996 calls before cache reuse.
 Use the same classification command and fixed output directory to resume across
-Slurm allocations. Completed rows are skipped. Optional `--max-new-samples` caps
-new examples per condition; it does not change the cohort or resume settings.
+Slurm allocations. Successful samples are skipped and failed samples are retried
+once per invocation. Optional `--max-new-samples` caps attempted samples per
+condition, including retries; it does not change the cohort or resume settings.
 Keep the same code, manifest, model, RPM, and skill version for continuations.
 Review the first cohort before preparing `remaining.jsonl` for the second phase.
 

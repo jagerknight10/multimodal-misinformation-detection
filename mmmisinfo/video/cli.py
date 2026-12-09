@@ -64,7 +64,7 @@ def parser():
     freeze.add_argument('--output', type=Path, required=True)
     freeze.add_argument('--cache-dir', type=Path, default=Path('data/video/cache'))
     freeze.add_argument('--max-new-samples', type=int)
-    evaluate = commands.add_parser('run', help='Run or resume a condition with terminal saved errors')
+    evaluate = commands.add_parser('run', help='Run or resume a condition; retry failed samples on restart')
     evaluate.add_argument('--manifest', type=Path, required=True)
     evaluate.add_argument('--output-dir', type=Path,
                           help='Results folder; defaults to results/video/<current-time>')

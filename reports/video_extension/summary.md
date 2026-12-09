@@ -15,6 +15,10 @@ Preparation checkpoints completed examples, records failures by stage, and retri
 pending examples after media repair. It keeps the full cohort and publishes its
 prepared manifest only when every example is ready. Raw video downloads are checked
 before replacing local files; targeted repair is available for unreadable copies.
+Classification also continues after a failed request or invalid reply. Restarting
+the same run retries failures once and skips valid predictions. Attempt history is
+retained; progress and metrics use each sample's latest attempt. Valid predictions
+are not retried merely because they disagree with the dataset decision.
 
 ## Dataset inputs
 
@@ -96,7 +100,7 @@ every condition, independently of routing. All three conditions use a final JSON
 object with `verdict` and `reason`. Routed specialist reports have no fixed internal
 schema. The code keeps raw replies and does not grade report fields or change
 predictions. Tool availability, budgets, and media bounds remain checked.
-Progress scores exclude pending examples. See [the exact diagnostic rerun](diagnostic_rerun.md).
+Progress scores exclude unattempted examples. See [the exact diagnostic rerun](diagnostic_rerun.md).
 The current 10-example cluster pilot completed with no inference errors: all three
 conditions scored 7/10 with macro-F1 about 0.697. Baseline and unified predictions
 matched; routed exchanged one correct and one incorrect prediction. These pilot

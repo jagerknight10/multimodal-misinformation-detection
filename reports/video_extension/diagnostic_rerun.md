@@ -43,7 +43,9 @@ for this comparison. Routed execution loads only the selected v2 specialist core
 plus aggregation, while unified execution loads the full unified core. To test
 additional frame inspection, remove `--max-tools 0`. Each command generates a run
 ID from the current local date and time and prints the results path. To continue
-a run, pass that path as `--output-dir`. Saved failures in an old run are not retried.
+a run, pass that path as `--output-dir`. Failed classifications are retried once
+when the command is repeated; successful samples are skipped. A code or method
+change still requires a separate output directory.
 
 ## Check whether external evidence resolves the factual question
 
@@ -82,9 +84,11 @@ page reading. This is a separate experiment because the router controls retrieva
 
 ## Read the results
 
-The summaries report accuracy and F1 on completed examples. Saved API or format
-failures count as incorrect; pending examples do not. `full_manifest_accuracy`
-shows the older denominator explicitly.
+The summaries report accuracy and F1 from the latest result for each attempted
+example. A latest API or format failure counts as incorrect until successfully
+retried; unattempted examples are excluded. `completed` counts valid decisions,
+and `pending` includes failed and unattempted examples. `full_manifest_accuracy`
+uses all selected examples. Attempt history remains in the JSONL file.
 
 All three conditions return a small JSON object with `verdict` (`real` or `fake`)
 and `reason`. The reason must state important evidence limits. Routed replies also
