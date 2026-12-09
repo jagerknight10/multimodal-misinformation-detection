@@ -11,6 +11,10 @@ has 499 different videos, 505 fake examples, and 495 real examples. Retrieval is
 frozen once before classification so all three conditions receive the same evidence,
 including recorded read failures. The first comparison uses 4,000 classification
 calls. Preparation and inference reuse caches or saved progress across allocations.
+Preparation checkpoints completed examples, records failures by stage, and retries
+pending examples after media repair. It keeps the full cohort and publishes its
+prepared manifest only when every example is ready. Raw video downloads are checked
+before replacing local files; targeted repair is available for unreadable copies.
 
 ## Dataset inputs
 

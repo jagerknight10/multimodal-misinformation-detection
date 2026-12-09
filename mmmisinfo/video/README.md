@@ -251,8 +251,27 @@ python -m mmmisinfo.video prepare \
 
 `--videos-only` avoids downloading released frames that raw-video sampling replaces.
 Repeat download or preparation commands after an interruption. Existing downloads,
-sampled frames, transcripts, and OCR are reused. Preparation prints progress and
-publishes its output manifest after every example has been prepared.
+sampled frames, transcripts, and OCR are reused. Preparation saves each completed
+record under `prepared_checkpoints/`. A failed record is logged with its sample ID,
+source video, stage, and error in `prepared.prepare_errors.jsonl`; preparation then
+continues with later examples. The final manifest is published only when all 1,000
+examples are ready. Failed records remain pending and are not removed from the cohort.
+Repeat the same command after repair to reuse completed records and retry pending ones.
+
+To repair missing or unreadable raw videos:
+
+```bash
+python -m mmmisinfo.video download-media \
+  --manifest data/video/FakeVV/split_1000/first.jsonl \
+  --videos-only --repair --max-new-files 1000
+```
+
+Add `--sample-id fakevv-00080` to target one example's video. Shared source videos
+are downloaded once. A repaired file is checked before replacing the old copy;
+incomplete HTTP downloads are rejected. If the downloaded source also cannot be
+decoded on the node, it is reported without replacing the existing file. Missing,
+empty, and unreadable video files have distinct messages. Unreadable-file messages
+include the byte count and OpenCV version to help distinguish copy and decoder issues.
 
 Retrieve and freeze search results and article passages once:
 
@@ -298,7 +317,7 @@ Review the first cohort before preparing `remaining.jsonl` for the second phase.
 ## Offline checks
 
 ```sh
-python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_batch mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages -v
+python3 -m unittest mmmisinfo.video.test_video mmmisinfo.video.test_batch mmmisinfo.video.test_preparation mmmisinfo.video.test_retrieval mmmisinfo.retrieval.test_pages -v
 ```
 
 The checks cover input separation, source-group selection, frame order, unavailable

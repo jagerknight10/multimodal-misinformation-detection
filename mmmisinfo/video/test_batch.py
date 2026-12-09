@@ -90,7 +90,8 @@ class BatchTests(unittest.TestCase):
             record['frames'][0]['path'] = str(self.root / 'unrequested-frame.jpg')
         manifest = self.root / 'raw.jsonl'
         write_rows(manifest, records)
-        with patch('mmmisinfo.video.cli.urllib.request.urlopen', side_effect=lambda *a, **k: io.BytesIO(b'video')) as fetch:
+        with patch('mmmisinfo.video.cli.urllib.request.urlopen', side_effect=lambda *a, **k: io.BytesIO(b'video')) as fetch, \
+             patch('mmmisinfo.video.cli.inspect_video', return_value={'duration_seconds': 1}):
             main(['download-media', '--manifest', str(manifest), '--videos-only'])
         self.assertEqual(fetch.call_count, 2)
         self.assertTrue(all(call.args[0].endswith('.mp4') for call in fetch.call_args_list))

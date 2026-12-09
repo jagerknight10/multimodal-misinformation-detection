@@ -1,7 +1,6 @@
 """Commands for dataset audit, media preparation, and video evaluation."""
 
 import argparse
-import copy
 import json
 import ssl
 import urllib.request
@@ -11,14 +10,12 @@ from pathlib import Path
 import certifi
 
 from ..benchmark.soclaas import SoCLaaSClient
-from ..benchmark.runner import RateLimiter
-from .client import PacedClient
 from .data import (audit, digest, load_fakevv, read_rows, select_sources, split_sources,
                    write_json, write_rows, repair_inputs, select_samples)
 from .evidence import freeze_evidence
-from .media import inspect_video, sample_frames, transcribe_video
+from .media import inspect_video
+from .preparation import prepare_records
 from .runner import run
-from .tools import read_text
 
 
 def parser():
@@ -49,6 +46,8 @@ def parser():
     download.add_argument('--videos-only', action='store_true',
                           help='Download only raw videos for prepare --sample-video')
     download.add_argument('--max-new-files', type=int, default=20)
+    download.add_argument('--repair', action='store_true', help='Redownload existing unreadable videos')
+    download.add_argument('--sample-id', action='append', help='Download only these examples; repeat as needed')
     prepare = commands.add_parser('prepare', help='Prepare local media and optional ASR/text observations')
     prepare.add_argument('--manifest', type=Path, required=True)
     prepare.add_argument('--output', type=Path, required=True)
@@ -146,7 +145,7 @@ def main(argv=None):
         if args.max_new_files < 1:
             raise ValueError('max-new-files must be positive')
         downloads = {}
-        for record in read_rows(args.manifest):
+        for record in select_samples(read_rows(args.manifest), args.sample_id):
             source = record['source_video_id']
             if not args.videos_only:
                 for frame in record['frames']:
@@ -155,50 +154,46 @@ def main(argv=None):
                 raise ValueError('videos-only requires video_path for every example')
             if (args.videos or args.videos_only) and record.get('video_path'):
                 downloads[record['video_path']] = ('FakeVV_testset_video', source + '.mp4')
-        completed = 0
+        completed, repaired = 0, 0
         for destination, (dataset, relative) in downloads.items():
             path = Path(destination)
+            needs_repair = False
             if path.is_file():
-                continue
+                if not args.repair or dataset != 'FakeVV_testset_video':
+                    continue
+                try:
+                    inspect_video(path)
+                    continue
+                except (ValueError, OSError):
+                    needs_repair = True
             if completed >= args.max_new_files:
                 break
             url = f'https://huggingface.co/datasets/fanrui00/{dataset}/resolve/main/{relative}'
             context = ssl.create_default_context(cafile=certifi.where())
             path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(path.suffix + '.download')
+            temporary = path.with_name(path.stem + '.download' + path.suffix)
             with urllib.request.urlopen(url, timeout=60, context=context) as response, temporary.open('wb') as stream:
+                expected_size = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
+                downloaded_size = 0
                 while chunk := response.read(1024 * 1024):
                     stream.write(chunk)
+                    downloaded_size += len(chunk)
+            if expected_size and downloaded_size != int(expected_size):
+                raise OSError(f'Incomplete download: {path}; expected {expected_size}, received {downloaded_size} bytes')
+            if dataset == 'FakeVV_testset_video':
+                inspect_video(temporary)
             temporary.replace(path)
             completed += 1
-        print(json.dumps({'downloaded': completed, 'missing': sum(not Path(p).is_file() for p in downloads)}))
+            repaired += int(needs_repair)
+        print(json.dumps({'downloaded': completed, 'repaired': repaired,
+                          'missing': sum(not Path(p).is_file() for p in downloads)}))
     elif args.command == 'prepare':
-        records = copy.deepcopy(read_rows(args.manifest))
-        if args.rpm <= 0:
-            raise ValueError('RPM must be positive')
-        client = (PacedClient(SoCLaaSClient(model=args.model, max_retries=0), RateLimiter(args.rpm))
-                  if args.transcribe or args.read_text else None)
-        for index, record in enumerate(records, 1):
-            video = record.get('video_path')
-            if args.sample_video:
-                if not video:
-                    raise ValueError('Sampling requires video_path for every record')
-                record['frames'], info = sample_frames(video, args.cache_dir, args.frames)
-                record['duration_seconds'] = info['duration_seconds']
-            elif video:
-                record['duration_seconds'] = inspect_video(video)['duration_seconds']
-            for frame in record['frames']:
-                if not Path(frame['path']).is_file():
-                    raise FileNotFoundError(frame['path'])
-            if args.transcribe:
-                if not video:
-                    raise ValueError('Transcription requires video_path')
-                record['transcript'] = transcribe_video(video, args.cache_dir, client, args.asr_model)
-            if args.read_text:
-                record['ocr'] = read_text(client, record['frames'], args.cache_dir)
-            print(f"prepare: {index}/{len(records)} {record['sample_id']}", flush=True)
-        write_rows(args.output, records)
-        print(json.dumps(audit(records), indent=2))
+        if args.output.resolve() == args.manifest.resolve():
+            raise ValueError('Use a separate output path for prepared inputs')
+        result = prepare_records(read_rows(args.manifest), args.output, args.cache_dir,
+                                 args.sample_video, args.frames, args.transcribe, args.read_text,
+                                 args.model, args.asr_model, args.rpm)
+        print(json.dumps(result, indent=2))
     elif args.command == 'freeze-evidence':
         if args.output.resolve() == args.manifest.resolve():
             raise ValueError('Use a separate output path for frozen evidence')

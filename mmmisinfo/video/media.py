@@ -10,12 +10,18 @@ from .data import digest, file_digest, write_json
 
 def inspect_video(path):
     import cv2
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f'Video file is missing: {path}')
+    size = path.stat().st_size
+    if not size:
+        raise ValueError(f'Video file is empty: {path}')
     capture = cv2.VideoCapture(str(path))
     try:
         fps = capture.get(cv2.CAP_PROP_FPS)
         count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
         if not capture.isOpened() or fps <= 0 or count <= 0:
-            raise ValueError(f'Cannot read video: {path}')
+            raise ValueError(f'Cannot read video: {path} ({size} bytes; OpenCV {cv2.__version__})')
         return {'fps': fps, 'frame_count': int(count), 'duration_seconds': count / fps}
     finally:
         capture.release()
