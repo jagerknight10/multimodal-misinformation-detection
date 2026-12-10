@@ -100,18 +100,46 @@ class BatchTests(unittest.TestCase):
 
     def test_search_failure_can_resume_without_repeating_completed_queries(self):
         output = self.root / 'frozen.jsonl'
-        with patch('mmmisinfo.video.evidence.search_evidence', side_effect=[self.evidence('Claim 0'), RuntimeError('offline')]):
-            with self.assertRaisesRegex(RuntimeError, 'Search failed for 1'):
-                freeze_evidence(self.records, output)
+        records = self.records + [dict(self.records[0], sample_id='2', claim='Claim 2')]
+        with patch('mmmisinfo.video.evidence.search_evidence', side_effect=[
+                self.evidence('Claim 0'), RuntimeError('offline'), self.evidence('Claim 2')]) as search:
+            result = freeze_evidence(records, output)
+        self.assertEqual(search.call_count, 3)
+        self.assertEqual(result['completed'], 2)
+        self.assertEqual(result['pending'], 1)
+        self.assertEqual(result['errors'], 1)
+        self.assertEqual(read_rows(result['error_report'])[0]['sample_id'], '1')
         self.assertFalse(output.exists())
         with patch('mmmisinfo.video.evidence.search_evidence', side_effect=self.evidence) as search:
-            freeze_evidence(self.records, output)
+            result = freeze_evidence(records, output)
         self.assertEqual(search.call_count, 1)
         self.assertEqual(search.call_args.args[0], 'Claim 1')
-        changed = copy.deepcopy(self.records)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['errors'], 0)
+        self.assertEqual(read_rows(result['error_report']), [])
+        changed = copy.deepcopy(records)
         changed[0]['claim'] = 'Changed claim'
         with self.assertRaisesRegex(ValueError, 'inputs or method changed'):
             freeze_evidence(changed, output)
+
+    def test_legacy_collector_checkpoints_resume_but_retrieval_changes_are_rejected(self):
+        output = self.root / 'frozen.jsonl'
+        with patch('mmmisinfo.video.evidence.search_evidence', side_effect=self.evidence):
+            result = freeze_evidence(self.records, output, max_new_samples=1)
+        config_path = Path(result['checkpoint_dir']) / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['implementation']['video/evidence.py'] = 'legacy-collector-hash'
+        config_path.write_text(json.dumps(config))
+        with patch('mmmisinfo.video.evidence.search_evidence', side_effect=self.evidence) as search:
+            result = freeze_evidence(self.records, output)
+        self.assertTrue(result['complete'])
+        self.assertEqual(search.call_count, 1)
+        config = json.loads(config_path.read_text())
+        self.assertNotIn('video/evidence.py', config['implementation'])
+        config['implementation']['retrieval/pages.py'] = 'changed-page-reader'
+        config_path.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, 'inputs or method changed'):
+            freeze_evidence(self.records, output)
 
     def test_all_modes_replay_identical_frozen_observations_without_retrieval(self):
         output = self.root / 'frozen.jsonl'

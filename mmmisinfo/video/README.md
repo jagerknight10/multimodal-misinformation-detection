@@ -291,8 +291,13 @@ python -m mmmisinfo.video freeze-evidence \
 
 Repeat that command until `complete` is true and `completed` is 1000. It checkpoints
 each example under `frozen_evidence/` and publishes `frozen.jsonl` only when all
-examples are complete. A search API failure stops collection and can be retried;
-page failures are recorded in the snapshot. Once a sample is frozen, its failed
+examples are complete. A search API failure is written to
+`frozen.evidence_errors.jsonl`; collection continues with later examples. Repeating
+the same command retries samples without completed snapshots and reuses completed
+ones. Failed searches remain pending and do not produce an empty evidence snapshot.
+Existing checkpoints from the earlier collector are retained when only collection
+failure handling changes; input, search, and page-reader changes are still rejected.
+Page failures are recorded in the snapshot. Once a sample is frozen, its failed
 page reads are also replayed unchanged across conditions. No model calls are used
 to collect evidence. The collector refuses to mix changed input or reader settings.
 

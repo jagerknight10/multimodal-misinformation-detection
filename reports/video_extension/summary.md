@@ -19,6 +19,14 @@ Classification also continues after a failed request or invalid reply. Restartin
 the same run retries failures once and skips valid predictions. Attempt history is
 retained; progress and metrics use each sample's latest attempt. Valid predictions
 are not retried merely because they disagree with the dataset decision.
+Evidence collection records failed search requests, continues with later samples,
+and retries unresolved samples on restart. Completed snapshots are preserved,
+including through the collector failure-handling update.
+
+Cluster preparation produced 976 complete examples from the selected 1,000. The
+24 failed examples are accepted exclusions for this evaluation. All three modes
+will use the same 976 records and frozen evidence: 97.6% preparation coverage and
+3,904 classification calls. The remaining 1,000-example cohort is still reserved.
 
 ## Dataset inputs
 
