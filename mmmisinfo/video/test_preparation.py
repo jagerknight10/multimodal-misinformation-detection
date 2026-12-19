@@ -33,10 +33,10 @@ class PreparationTests(unittest.TestCase):
         self.output = self.root / 'prepared.jsonl'
 
     def good_sample(self, *_args):
-        return copy.deepcopy(self.frames), {'duration_seconds': 1.0}
+        return copy.deepcopy(self.frames), {'duration_seconds': 1.0, 'fps': 25.0}
 
     def test_failure_checkpoint_repair_and_no_repeated_asr_or_ocr(self):
-        def sample(path, *_args):
+        def sample(path, *_args, **_kwargs):
             if Path(path).read_bytes() == b'bad':
                 raise ValueError('Cannot read video')
             return self.good_sample()

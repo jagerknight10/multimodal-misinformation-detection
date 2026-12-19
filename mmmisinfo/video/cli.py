@@ -10,7 +10,8 @@ from pathlib import Path
 import certifi
 
 from ..benchmark.soclaas import SoCLaaSClient
-from .data import (audit, digest, load_fakevv, read_rows, select_sources, split_sources,
+from .data import (audit, digest, load_fakett, load_fakevv, load_groundlie360, load_ravm,
+                   read_rows, select_sources, split_sources, temporal_split,
                    write_json, write_rows, repair_inputs, select_samples)
 from .evidence import freeze_evidence
 from .media import inspect_video
@@ -31,6 +32,26 @@ def parser():
     convert.add_argument('--output', type=Path, required=True)
     convert.add_argument('--max-videos', type=int)
     convert.add_argument('--seed', type=int, default=20261125)
+    fakett = commands.add_parser('import-fakett', help='Import FakeTT annotations and optional official split')
+    fakett.add_argument('--annotations', type=Path, required=True)
+    fakett.add_argument('--video-root', type=Path, required=True)
+    fakett.add_argument('--frame-root', type=Path)
+    fakett.add_argument('--split-file', type=Path, help='Optional vid_time3_*.txt video ID list')
+    fakett.add_argument('--temporal-split-dir', type=Path, help='Optional directory to write 70/15/15 train/val/test.jsonl')
+    fakett.add_argument('--output', type=Path, required=True)
+    ravm = commands.add_parser('import-ravm', help='Import RAVM (VMD-FACT) with RAVM* deduplication')
+    ravm.add_argument('--annotations', type=Path, required=True)
+    ravm.add_argument('--video-root', type=Path, required=True)
+    ravm.add_argument('--split', choices=['train', 'val', 'validation', 'test'])
+    ravm.add_argument('--include-imported', action='store_true', help='Include FakeTT/FMNV rows instead of RAVM*')
+    ravm.add_argument('--deduplicate-manifest', action='append', type=Path,
+                      help='Exclude rows matching claims/videos in these manifests')
+    ravm.add_argument('--output', type=Path, required=True)
+    gl360 = commands.add_parser('import-groundlie360', help='Import GroundLie360 with 6-type and temporal spans')
+    gl360.add_argument('--annotations', type=Path, required=True)
+    gl360.add_argument('--video-root', type=Path, required=True)
+    gl360.add_argument('--split', choices=['train', 'val', 'test'])
+    gl360.add_argument('--output', type=Path, required=True)
     split = commands.add_parser('split', help='Keep source videos together in a fixed first and remaining cohort')
     split.add_argument('--manifest', type=Path, required=True)
     split.add_argument('--output-dir', type=Path, required=True)
@@ -42,6 +63,8 @@ def parser():
     repair.add_argument('--output', type=Path, required=True)
     download = commands.add_parser('download-media', help='Download only the FakeVV media named in a manifest')
     download.add_argument('--manifest', type=Path, required=True)
+    download.add_argument('--hf-split', choices=['test', 'train'], default='test',
+                          help='Hugging Face fanrui00 FakeVV split repository (FakeVV_testset vs FakeVV_trainset)')
     download.add_argument('--videos', action='store_true', help='Also download the raw video files')
     download.add_argument('--videos-only', action='store_true',
                           help='Download only raw videos for prepare --sample-video')
@@ -53,6 +76,7 @@ def parser():
     prepare.add_argument('--output', type=Path, required=True)
     prepare.add_argument('--cache-dir', type=Path, default=Path('data/video/cache'))
     prepare.add_argument('--sample-video', action='store_true', help='Sample raw video instead of using released frames')
+    prepare.add_argument('--sampling', choices=['midpoint-v1', 'adjacent-pairs-v1'], default='midpoint-v1')
     prepare.add_argument('--frames', type=int, default=8)
     prepare.add_argument('--transcribe', action='store_true', help='Make cached ASR calls; requires ffmpeg')
     prepare.add_argument('--read-text', action='store_true', help='Make cached vision calls to read text')
@@ -85,6 +109,7 @@ def parser():
     evaluate.add_argument('--max-output-tokens', type=int, default=1800)
     evaluate.add_argument('--rpm', type=float, default=2)
     evaluate.add_argument('--max-new-samples', type=int)
+    evaluate.add_argument('--teacher-supervision', action='store_true', help='Request cited findings for audited distillation')
     evaluate.add_argument('--dry-run', action='store_true')
     return result
 
@@ -117,6 +142,33 @@ def main(argv=None):
         report = audit(records)
         args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
         print(json.dumps(report, indent=2))
+    elif args.command == 'import-fakett':
+        records = load_fakett(args.annotations, args.video_root, args.split_file, args.frame_root)
+        write_rows(args.output, records)
+        report = audit(records)
+        if args.temporal_split_dir:
+            splits = temporal_split(records)
+            report['temporal_splits'] = {}
+            for split_name, split_rows in splits.items():
+                split_path = args.temporal_split_dir / f'{split_name}.jsonl'
+                write_rows(split_path, split_rows)
+                report['temporal_splits'][split_name] = {'examples': len(split_rows), 'path': str(split_path)}
+        args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
+    elif args.command == 'import-ravm':
+        records = load_ravm(args.annotations, args.video_root, split=args.split,
+                            exclude_imported=not args.include_imported,
+                            deduplicate_manifests=args.deduplicate_manifest)
+        write_rows(args.output, records)
+        report = audit(records)
+        args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
+    elif args.command == 'import-groundlie360':
+        records = load_groundlie360(args.annotations, args.video_root, split=args.split)
+        write_rows(args.output, records)
+        report = audit(records)
+        args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
     elif args.command == 'repair-inputs':
         if args.output.resolve() == args.manifest.resolve():
             raise ValueError('Use a new output path to preserve the original prepared inputs')
@@ -144,22 +196,24 @@ def main(argv=None):
     elif args.command == 'download-media':
         if args.max_new_files < 1:
             raise ValueError('max-new-files must be positive')
+        frame_repo = 'FakeVV_trainset' if args.hf_split == 'train' else 'FakeVV_testset'
+        video_repo = f'{frame_repo}_video'
         downloads = {}
         for record in select_samples(read_rows(args.manifest), args.sample_id):
             source = record['source_video_id']
             if not args.videos_only:
                 for frame in record['frames']:
-                    downloads[frame['path']] = ('FakeVV_testset', source + '/' + Path(frame['path']).name)
+                    downloads[frame['path']] = (frame_repo, source + '/' + Path(frame['path']).name)
             if args.videos_only and not record.get('video_path'):
                 raise ValueError('videos-only requires video_path for every example')
             if (args.videos or args.videos_only) and record.get('video_path'):
-                downloads[record['video_path']] = ('FakeVV_testset_video', source + '.mp4')
+                downloads[record['video_path']] = (video_repo, source + '.mp4')
         completed, repaired = 0, 0
         for destination, (dataset, relative) in downloads.items():
             path = Path(destination)
             needs_repair = False
             if path.is_file():
-                if not args.repair or dataset != 'FakeVV_testset_video':
+                if not args.repair or dataset != video_repo:
                     continue
                 try:
                     inspect_video(path)
@@ -180,7 +234,7 @@ def main(argv=None):
                     downloaded_size += len(chunk)
             if expected_size and downloaded_size != int(expected_size):
                 raise OSError(f'Incomplete download: {path}; expected {expected_size}, received {downloaded_size} bytes')
-            if dataset == 'FakeVV_testset_video':
+            if dataset == video_repo:
                 inspect_video(temporary)
             temporary.replace(path)
             completed += 1
@@ -192,7 +246,7 @@ def main(argv=None):
             raise ValueError('Use a separate output path for prepared inputs')
         result = prepare_records(read_rows(args.manifest), args.output, args.cache_dir,
                                  args.sample_video, args.frames, args.transcribe, args.read_text,
-                                 args.model, args.asr_model, args.rpm)
+                                 args.model, args.asr_model, args.rpm, sampling=args.sampling)
         print(json.dumps(result, indent=2))
     elif args.command == 'freeze-evidence':
         if args.output.resolve() == args.manifest.resolve():
@@ -207,5 +261,6 @@ def main(argv=None):
                      args.router_model, args.cache_dir, args.allow_search, args.allow_asr,
                      args.allow_ocr, args.asr_model, args.max_tools, args.rpm,
                      args.max_output_tokens, args.max_new_samples, dry_run=args.dry_run,
-                     with_search=args.with_search, skill_version=args.skill_version)
+                     with_search=args.with_search, skill_version=args.skill_version,
+                     teacher_supervision=args.teacher_supervision)
         print(json.dumps(result, indent=2))

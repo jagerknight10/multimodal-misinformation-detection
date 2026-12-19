@@ -12,7 +12,7 @@ from ..benchmark.runner import RateLimiter
 from ..benchmark.soclaas import SoCLaaSClient, load_env_file
 from ..retrieval.pages import reader_settings
 from .client import PacedClient
-from .data import digest, file_digest, model_input, read_rows, write_json
+from .data import evidence_digest, digest, file_digest, model_input, read_rows, write_json
 from .prompts import instructions, input_text, router_instructions
 from .routing import parse_decision, validate_route
 from .tools import available_tools, execute_tools, search_evidence
@@ -102,17 +102,17 @@ def run(records, output_dir, condition='unified', model='qwen3-vl:32b', router_m
         cache_root='data/video/cache', allow_search=False, allow_asr=False, allow_ocr=False,
         asr_model='whisper-large-v3', max_tools=3, rpm=2, max_tokens=1800,
         max_new_samples=None, client=None, router_client=None, dry_run=False, with_search=False,
-        skill_version=None):
+        skill_version=None, teacher_supervision=False):
     load_env_file()
     with use_skill_version(skill_version):
         return _run(records, output_dir, condition, model, router_model, cache_root,
                     allow_search, allow_asr, allow_ocr, asr_model, max_tools, rpm,
-                    max_tokens, max_new_samples, client, router_client, dry_run, with_search)
+                    max_tokens, max_new_samples, client, router_client, dry_run, with_search, teacher_supervision)
 
 
 def _run(records, output_dir, condition, model, router_model, cache_root,
          allow_search, allow_asr, allow_ocr, asr_model, max_tools, rpm,
-         max_tokens, max_new_samples, client, router_client, dry_run, with_search):
+         max_tokens, max_new_samples, client, router_client, dry_run, with_search, teacher_supervision):
     if condition not in ('baseline', 'unified', 'routed') or not 0 <= max_tools <= 6:
         raise ValueError('Invalid condition or tool budget')
     if rpm <= 0 or max_tokens < 1 or (max_new_samples is not None and max_new_samples < 1):
@@ -126,7 +126,7 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
         Path(__file__).parents[1] / 'benchmark' / 'soclaas.py',
         Path(__file__).parents[1] / 'retrieval' / 'serper.py',
         Path(__file__).parents[1] / 'retrieval' / 'pages.py']
-    config = {'condition': condition, 'model': model, 'router_model': router_model,
+    config = {'teacher_supervision': teacher_supervision, 'condition': condition, 'model': model, 'router_model': router_model,
               'manifest_hash': digest(records), 'media_hashes': media_hashes,
               'skill_version': _skill_version(),
               'skills': {name: digest(_read_skill(name))
@@ -222,11 +222,27 @@ def _run(records, output_dir, condition, model, router_model, cache_root,
             frames = record['frames'] + extra
             saved['verifier_prompt'] = input_text(record, observations, route)
             saved['verifier_instructions'] = instructions(condition, route)
+            if teacher_supervision:
+                saved['verifier_instructions'] += '\n' + (
+                    'For distillation, also include evidence_refs (references actually used in the reason) '
+                    'and mechanism_findings, a list of objects with mechanism (textual, visual_forensic, '
+                    'or cross_modal), target (0 or 1), evidence_refs, and finding (a specific supported observation). '
+                    'Report findings only after verification. A selected check is not a positive finding. '
+                    'Omit uncertain mechanism labels. Do not invent evidence references. '
+                    'Use reliability_group explanation for the reason and the mechanism name for each finding. '
+                    'Generated video is not automatically false news.')
             reply = base.chat_media(saved['verifier_prompt'], frames,
                                      saved['verifier_instructions'], max_tokens=max_tokens)
             saved['api_responses']['verifier'] = reply
             saved['raw_response'] = base.text_from_chat_response(reply)
             saved['decision'] = parse_decision(saved['raw_response'])
+            if teacher_supervision:
+                saved['evidence_hash'] = evidence_digest(record)
+                from .routing import json_object
+                structured = json_object(saved['raw_response'])
+                for key in ('evidence_refs', 'mechanism_findings', 'reliability_group'):
+                    if key in structured:
+                        saved['decision'][key] = structured[key]
         except Exception as exc:
             saved['error'] = f'{type(exc).__name__}: {exc}'[:1500]
         saved['runtime_seconds'] = round(time.monotonic() - started, 3)

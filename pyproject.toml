@@ -9,6 +9,15 @@ description = "Multimodal misinformation verification with fixed models and tool
 requires-python = ">=3.10"
 dependencies = ["certifi", "opencv-python-headless", "Pillow", "tzdata", "trafilatura>=2.0,<3"]
 
+[project.optional-dependencies]
+learning = [
+  "numpy>=1.26",
+  "torch>=2.4,<3",
+  "transformers==5.15.0",
+  "accelerate>=0.30.0",
+  "huggingface_hub>=0.24.0",
+]
+
 [tool.setuptools.packages.find]
 include = ["mmmisinfo*", "extraction"]
 namespaces = false

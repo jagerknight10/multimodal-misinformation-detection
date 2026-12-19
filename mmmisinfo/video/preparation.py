@@ -15,7 +15,7 @@ from .tools import OCR_INSTRUCTIONS, read_text
 
 def prepare_records(records, output, cache_root='data/video/cache', sample_video=False,
                     frames=8, transcribe=False, ocr=False, model='qwen3-vl:32b',
-                    asr_model='whisper-large-v3', rpm=2, client=None):
+                    asr_model='whisper-large-v3', rpm=2, client=None, sampling='midpoint-v1'):
     if rpm <= 0 or not 1 <= frames <= 64:
         raise ValueError('RPM must be positive and frames must be between 1 and 64')
     if not records or len({r['sample_id'] for r in records}) != len(records):
@@ -24,7 +24,7 @@ def prepare_records(records, output, cache_root='data/video/cache', sample_video
     checkpoint = output.parent / (output.stem + '_checkpoints')
     config = {'input_hash': digest(records), 'sample_video': sample_video, 'frames': frames,
               'transcribe': transcribe, 'ocr': ocr, 'model': model, 'asr_model': asr_model,
-              'ocr_instructions': OCR_INSTRUCTIONS, 'sampling': 'midpoint-v1'}
+              'ocr_instructions': OCR_INSTRUCTIONS, 'sampling': sampling}
     config_path = checkpoint / 'config.json'
     if config_path.is_file() and json.loads(config_path.read_text()) != config:
         raise ValueError('Preparation inputs or settings changed; use another output path')
@@ -58,7 +58,10 @@ def prepare_records(records, output, cache_root='data/video/cache', sample_video
             if sample_video:
                 if not video:
                     raise ValueError('Sampling requires video_path')
-                record['frames'], info = sample_frames(video, cache_root, frames)
+                record['frames'], info = sample_frames(video, cache_root, frames, sampling=sampling)
+                record['frame_sampling'] = sampling
+                record['video_sha256'] = media_hashes[video]
+                record['source_fps'] = info['fps']
                 record['duration_seconds'] = info['duration_seconds']
             elif video:
                 record['duration_seconds'] = inspect_video(video)['duration_seconds']
