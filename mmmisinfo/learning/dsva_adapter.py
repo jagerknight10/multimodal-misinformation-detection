@@ -30,6 +30,10 @@ class DSVAConfig:
     enabled: bool = True
     context_encoding: str = 'pixel-mask'
     include_native_video_tokens: bool = True
+    use_forensic_stream: bool = True
+    use_claim_conditioning: bool = True
+    use_temporal_selector: bool = False
+    selector_dim: int = 256
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -162,6 +166,10 @@ class DSVAAdapter(nn.Module):
             nn.LayerNorm(d),
         )
         self.context_queries = nn.Parameter(torch.randn(1, config.num_context_queries, d) * 0.02)
+        # Claim-conditioned query modulation BEFORE pooling the banner-masked clean scene
+        self.claim_query_proj = nn.Linear(config.llm_dim, d)
+        nn.init.zeros_(self.claim_query_proj.weight)
+        nn.init.zeros_(self.claim_query_proj.bias)
         self.context_blocks = nn.ModuleList([
             MaskedCrossAttentionBlock(d, config.num_heads, config.ffn_multiplier, config.dropout)
             for _ in range(config.num_layers)
@@ -178,6 +186,11 @@ class DSVAAdapter(nn.Module):
             nn.Linear(d // 2, 1),
         )
 
+        if not config.use_forensic_stream:
+            for mod in (self.forensic_in_proj, self.forensic_blocks, self.forensic_out_proj, self.forensic_time_head):
+                mod.requires_grad_(False)
+            self.forensic_queries.requires_grad = False
+
     def forward(
         self,
         tubelet_features: torch.Tensor,
@@ -185,6 +198,8 @@ class DSVAAdapter(nn.Module):
         overlay_mask: torch.Tensor | None = None,
         context_features: torch.Tensor | None = None,
         adjacent_tubelets: torch.Tensor | None = None,
+        claim_embed: torch.Tensor | None = None,
+        window_gates: torch.Tensor | None = None,
     ) -> DSVAOutputs:
         """Process unpacked single-video tubelet features.
 
@@ -192,53 +207,64 @@ class DSVAAdapter(nn.Module):
             tubelet_features: [T, N_p, vision_dim] from frozen Video-ViT.
             pixel_residuals: Optional [T, N_p, pixel_residual_dim] sub-tubelet pixel residuals.
             overlay_mask: Optional [T, N_p] float mask in [0, 1] marking screen-locked graphic banners.
+            context_features: Optional [T, N_p, vision_dim] separately encoded pixel-masked features.
+            adjacent_tubelets: Optional [T] boolean/float mask for adjacent tubelet differences.
+            claim_embed: Optional [llm_dim] pooled claim embedding conditioning Stream B queries before pooling.
+            window_gates: Optional [T] straight-through temporal selector weights (forward=1.0, backward=dL/dw).
         """
         if tubelet_features.ndim != 3:
             raise ValueError(f'Expected [T, N_p, vision_dim], got {tuple(tubelet_features.shape)}')
         t_len, n_patches, _ = tubelet_features.shape
         device = tubelet_features.device
-        param_dtype = self.forensic_queries.dtype
+        param_dtype = self.context_queries.dtype
         feats = tubelet_features.to(param_dtype)
-
-        if pixel_residuals is None:
-            pix = torch.zeros(
-                (t_len, n_patches, self.config.pixel_residual_dim),
-                device=device,
-                dtype=param_dtype,
-            )
-        else:
-            pix = pixel_residuals.to(device=device, dtype=param_dtype)
 
         # Temporal index embeddings clamped cleanly to max_tubelets - 1
         t_idx = torch.arange(t_len, device=device).clamp(max=self.config.max_tubelets - 1)
         t_emb = self.time_embed(t_idx).unsqueeze(1)  # [T, 1, d]
 
-        # --- Stream A: Spatiotemporal Forensic Stream ---
-        delta_feats = torch.zeros_like(feats)
-        if t_len > 1:
-            delta_feats[1:] = feats[1:] - feats[:-1]
-        if adjacent_tubelets is not None:
-            delta_feats = delta_feats * adjacent_tubelets.to(device=device, dtype=param_dtype)[:, None, None]
-        for_in = torch.cat([feats, delta_feats, pix], dim=-1)  # [T, N_p, 2*vision_dim + pix_dim]
-        h_for = self.forensic_in_proj(for_in) + t_emb           # [T, N_p, d]
+        # --- Stream A: Optional Spatiotemporal Forensic Stream ---
+        if self.config.use_forensic_stream:
+            if pixel_residuals is None:
+                pix = torch.zeros(
+                    (t_len, n_patches, self.config.pixel_residual_dim),
+                    device=device,
+                    dtype=param_dtype,
+                )
+            else:
+                pix = pixel_residuals.to(device=device, dtype=param_dtype)
+            delta_feats = torch.zeros_like(feats)
+            if t_len > 1:
+                delta_feats[1:] = feats[1:] - feats[:-1]
+            if adjacent_tubelets is not None:
+                delta_feats = delta_feats * adjacent_tubelets.to(device=device, dtype=param_dtype)[:, None, None]
+            for_in = torch.cat([feats, delta_feats, pix], dim=-1)  # [T, N_p, 2*vision_dim + pix_dim]
+            h_for = self.forensic_in_proj(for_in) + t_emb           # [T, N_p, d]
 
-        # Per-tubelet forensic anomaly logits
-        for_mean = h_for.mean(dim=1)
-        for_max = h_for.max(dim=1).values
-        forensic_tubelet_logits = self.forensic_time_head(
-            torch.cat([for_mean, for_max], dim=-1)
-        ).squeeze(-1)  # [T]
+            for_mean = h_for.mean(dim=1)
+            for_max = h_for.max(dim=1).values
+            forensic_tubelet_logits = self.forensic_time_head(
+                torch.cat([for_mean, for_max], dim=-1)
+            ).squeeze(-1)  # [T]
 
-        kv_for = h_for.reshape(1, t_len * n_patches, self.config.adapter_dim)
-        q_for = self.forensic_queries
-        for block in self.forensic_blocks:
-            q_for, _ = block(q_for, kv_for, additive_kv_bias=None)
-        u_for = q_for.squeeze(0)                     # [K_f, d]
-        z_for = self.forensic_out_proj(u_for)        # [K_f, llm_dim]
+            kv_for = h_for.reshape(1, t_len * n_patches, self.config.adapter_dim)
+            q_for = self.forensic_queries
+            for block in self.forensic_blocks:
+                q_for, _ = block(q_for, kv_for, additive_kv_bias=None)
+            u_for = q_for.squeeze(0)                     # [K_f, d]
+            z_for = self.forensic_out_proj(u_for)        # [K_f, llm_dim]
+        else:
+            u_for = torch.zeros((0, self.config.adapter_dim), device=device, dtype=param_dtype)
+            z_for = torch.zeros((0, self.config.llm_dim), device=device, dtype=param_dtype)
+            forensic_tubelet_logits = torch.zeros((t_len,), device=device, dtype=param_dtype)
 
-        # --- Stream B: Overlay-Deconfounded Clean-Scene Stream ---
+        # --- Stream B: Claim-Conditioned, Banner-Masked Clean-Scene Stream ---
         ctx_feats = feats if context_features is None else context_features.to(device=device, dtype=param_dtype)
         h_ctx = self.context_in_proj(ctx_feats) + t_emb  # [T, N_p, d]
+        if window_gates is not None:
+            gates = window_gates.to(device=device, dtype=param_dtype)
+            if gates.numel() == t_len:
+                h_ctx = h_ctx * gates[:, None, None]
         if overlay_mask is not None:
             mask = overlay_mask.to(device=device, dtype=param_dtype).clamp(0.0, 1.0)
             additive_bias = (-self.config.mask_penalty * mask).reshape(1, t_len * n_patches)
@@ -252,6 +278,9 @@ class DSVAAdapter(nn.Module):
             h_ctx = h_ctx * unmasked_weight
         kv_ctx = h_ctx.reshape(1, t_len * n_patches, self.config.adapter_dim)
         q_ctx = self.context_queries
+        if self.config.use_claim_conditioning and claim_embed is not None:
+            c_mod = self.claim_query_proj(claim_embed.to(device=device, dtype=param_dtype))
+            q_ctx = q_ctx + c_mod.view(1, 1, self.config.adapter_dim)
         last_attn = None
         for block in self.context_blocks:
             q_ctx, last_attn = block(q_ctx, kv_ctx, additive_kv_bias=additive_bias)
@@ -271,10 +300,11 @@ class DSVAAdapter(nn.Module):
         attn_per_tubelet = last_attn.squeeze(0).view(self.config.num_context_queries, t_len, n_patches)
         context_attn_mass = attn_per_tubelet.sum(dim=-1).mean(dim=0)  # [T], sums to 1.0
 
+        forensic_pooled = u_for.mean(dim=0) if u_for.numel() else torch.zeros((self.config.adapter_dim,), device=device, dtype=param_dtype)
         return DSVAOutputs(
             forensic_llm_tokens=z_for,
             context_llm_tokens=z_ctx,
-            forensic_pooled=u_for.mean(dim=0),
+            forensic_pooled=forensic_pooled,
             context_pooled=u_ctx.mean(dim=0),
             forensic_tubelet_logits=forensic_tubelet_logits,
             context_tubelet_logits=context_tubelet_logits,
@@ -330,6 +360,10 @@ def compute_temporal_localization_loss(outputs_batch, verdict_targets, mechanism
                     raise ValueError('Temporal mask length differs from sampled tubelets')
                 losses.append(F.binary_cross_entropy_with_logits(logits, mask.to(logits.device).float()))
             elif 0 <= float(target) <= 1 and float(weight) > 0:
+                if name == 'context':
+                    # A video-level mismatch can be visually unsupported. It supplies no
+                    # positive or negative interval target for the selected windows.
+                    continue
                 k = max(1, min(logits.numel(), round(logits.numel() * top_k_ratio)))
                 losses.append(float(weight) * F.binary_cross_entropy_with_logits(
                     logits.topk(k).values.mean(), logits.new_tensor(float(target))))

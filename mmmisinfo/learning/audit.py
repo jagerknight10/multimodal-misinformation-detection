@@ -4,6 +4,21 @@ from collections import defaultdict
 from pathlib import Path
 
 from ..video.data import digest, file_digest
+from ..video.annotations import visual_evidence_supervision, VISUAL_EVIDENCE_NAMES
+
+
+def visual_label_coverage(splits):
+    report = {}
+    for split, records in splits.items():
+        datasets = report.setdefault(split, {})
+        for row in records:
+            targets, weights = visual_evidence_supervision(row)
+            group = datasets.setdefault(row.get('dataset', 'unknown'), {
+                name: {'positive': 0, 'negative': 0, 'soft': 0, 'unknown_or_unweighted': 0} for name in VISUAL_EVIDENCE_NAMES})
+            for name, target, weight in zip(VISUAL_EVIDENCE_NAMES, targets, weights):
+                key = ('positive' if target == 1 else 'negative' if target == 0 else 'soft' if target is not None else 'unknown_or_unweighted') if weight > 0 else 'unknown_or_unweighted'
+                group[name][key] += 1
+    return report
 
 
 def audit_splits(splits, allow_event_overlap=False):
@@ -53,6 +68,7 @@ def audit_splits(splits, allow_event_overlap=False):
     if overlaps.get('event') and not allow_event_overlap:
         raise ValueError('Cross-split event overlap. Use official splits with an explicit event-overlap override, or supply event-disjoint splits.')
     return {'examples': {k: len(v) for k, v in splits.items()}, 'overlaps': overlaps,
+            'visual_evidence_coverage': visual_label_coverage(splits),
             'hashed_video_files': len(file_hashes), 'allow_event_overlap': allow_event_overlap,
             'manifest_hashes': {k: digest(v) for k, v in splits.items()},
             'near_duplicate_candidates': near_duplicate_candidates(splits),

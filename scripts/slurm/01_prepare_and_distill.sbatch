@@ -1,5 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=dsva_prep
+#SBATCH --partition=long
 #SBATCH --output=logs/dsva_prep_%j.out
 #SBATCH --error=logs/dsva_prep_%j.err
 #SBATCH --cpus-per-task=8
@@ -8,48 +9,35 @@
 
 set -euo pipefail
 
-# 1. Activate your cluster Python environment and move to repo root
+# Activate your cluster Python environment and move to repo root
 # source /path/to/your/venv/bin/activate
 cd "${SLURM_SUBMIT_DIR}"
 mkdir -p logs
 
 # Usage:
-#   sbatch scripts/slurm/01_prepare_and_distill.sbatch \
-#     data/video/FakeTT/splits/train.jsonl \
-#     data/video/FakeTT/splits/train_prepared.jsonl \
-#     data/video/FakeTT/splits/train_frozen.jsonl \
-#     data/video/FakeTT/splits/train_distill.jsonl \
-#     results/video/fakett_train_routed_32b
-# Optional arguments 6 and 7: calibration JSON and per-example human audit JSONL.
-# Without either review file, teacher generation completes but export waits for review.
+#   Train split (optional teacher + calibration):
+#     sbatch scripts/slurm/01_prepare_and_distill.sbatch \
+#       train.jsonl train_prepared.jsonl train_frozen.jsonl \
+#       train_distill.jsonl teacher_train_dir reliability.json
+#   Val / Test split (omit args 4-6; stops cleanly after filter-evidence):
+#     sbatch scripts/slurm/01_prepare_and_distill.sbatch \
+#       val.jsonl val_prepared.jsonl val_frozen.jsonl
 
 RAW_MANIFEST="${1:?Pass raw manifest path as arg 1}"
 PREPARED_MANIFEST="${2:?Pass prepared manifest path as arg 2}"
 FROZEN_MANIFEST="${3:?Pass frozen-evidence manifest path as arg 3}"
-DISTILL_MANIFEST="${4:?Pass output distillation manifest path as arg 4}"
+DISTILL_MANIFEST="${4:-}"
 TEACHER_DIR="${5:-}"
-CALIBRATION_FILE="${6:-}"
-TEACHER_AUDIT_FILE="${7:-}"
+CALIBRATION_JSON="${6:-}"
 UNFILTERED_MANIFEST="${FROZEN_MANIFEST%.jsonl}.unfiltered.jsonl"
 
-if [[ -n "${CALIBRATION_FILE}${TEACHER_AUDIT_FILE}" && -z "${TEACHER_DIR}" ]]; then
-  echo "Review files require a teacher output directory (argument 5)." >&2
-  exit 2
-fi
-for review_file in "${CALIBRATION_FILE}" "${TEACHER_AUDIT_FILE}"; do
-  if [[ -n "${review_file}" && ! -f "${review_file}" ]]; then
-    echo "Review file does not exist: ${review_file}" >&2
-    exit 2
-  fi
-done
-
-echo "[1/4] Preparing frames, Whisper ASR, and visible-text OCR..."
+echo "[1/3] Preparing frames, Whisper ASR, and visible-text OCR..."
 python3 -m mmmisinfo.video prepare \
   --manifest "${RAW_MANIFEST}" \
   --output "${PREPARED_MANIFEST}" \
   --sample-video --sampling adjacent-pairs-v1 --frames 16 --transcribe --read-text --rpm 4
 
-echo "[2/4] Freezing Serper web search and extracted article passages..."
+echo "[2/3] Freezing web search + article passages, then filtering before model use..."
 python3 -m mmmisinfo.video freeze-evidence \
   --manifest "${PREPARED_MANIFEST}" \
   --output "${UNFILTERED_MANIFEST}"
@@ -58,33 +46,24 @@ python3 -m mmmisinfo.learning filter-evidence \
   --manifest "${UNFILTERED_MANIFEST}" --output "${FROZEN_MANIFEST}"
 
 if [[ -n "${TEACHER_DIR}" ]]; then
-  echo "[3/4] Running 32B v2 routed specialist teacher on training split..."
+  echo "[3a/3] Running 32B v2 routed specialist teacher on filtered training split..."
   python3 -m mmmisinfo.video run \
     --manifest "${FROZEN_MANIFEST}" \
     --output-dir "${TEACHER_DIR}" \
     --model qwen3-vl:32b --condition routed \
     --skill-version v2 --max-tools 0 --rpm 4 --teacher-supervision
+fi
 
-  if [[ -z "${CALIBRATION_FILE}${TEACHER_AUDIT_FILE}" ]]; then
-    echo "[4/4] Teacher outputs are ready for a human sample review."
-    echo "No distillation manifest was written by this job."
-    echo "Run calibrate-teacher, then export-distill with --calibration; see mmmisinfo/learning/README.md."
-    exit 0
+if [[ -n "${DISTILL_MANIFEST}" ]]; then
+  echo "[3b/3] Exporting training distillation manifest..."
+  CMD=(python3 -m mmmisinfo.learning export-distill --manifest "${FROZEN_MANIFEST}" --output "${DISTILL_MANIFEST}")
+  if [[ -n "${TEACHER_DIR}" ]]; then
+    CMD+=(--teacher-jsonl "${TEACHER_DIR}/routed.jsonl")
   fi
-
-  echo "[4/4] Exporting reviewed teacher supervision..."
-  export_args=(--manifest "${FROZEN_MANIFEST}" --teacher-jsonl "${TEACHER_DIR}/routed.jsonl"
-               --output "${DISTILL_MANIFEST}")
-  if [[ -n "${CALIBRATION_FILE}" ]]; then
-    export_args+=(--calibration "${CALIBRATION_FILE}")
+  if [[ -n "${CALIBRATION_JSON}" ]]; then
+    CMD+=(--calibration "${CALIBRATION_JSON}")
+  elif [[ -n "${TEACHER_DIR}" ]]; then
+    echo "NOTE: No calibration JSON passed (arg 6). Audit >=5 train examples/group and re-run export-distill --calibration reliability.json to enable teacher explanation/mechanism weights."
   fi
-  if [[ -n "${TEACHER_AUDIT_FILE}" ]]; then
-    export_args+=(--teacher-audit "${TEACHER_AUDIT_FILE}")
-  fi
-  python3 -m mmmisinfo.learning export-distill "${export_args[@]}"
-else
-  echo "[3-4/4] Exporting ground-truth structured & 3-way mechanism targets (no teacher JSONL passed)..."
-  python3 -m mmmisinfo.learning export-distill \
-    --manifest "${FROZEN_MANIFEST}" \
-    --output "${DISTILL_MANIFEST}"
+  "${CMD[@]}"
 fi

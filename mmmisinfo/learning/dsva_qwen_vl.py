@@ -22,9 +22,11 @@ from .dsva_adapter import (
     masked_binary_cross_entropy,
 )
 from .lora import apply_lora, extract_trainable_state_dict, trainable_parameter_summary
+from .temporal_selector import ClaimTemporalSelector, TemporalSelection
 
 FORENSIC_PAD_TOKEN = '<|forensic_pad|>'
 CONTEXT_PAD_TOKEN = '<|context_pad|>'
+VIS_STATUS_TOKEN = '<|vis_status|>'
 
 
 @dataclass
@@ -45,13 +47,25 @@ class DSVAModelOutput:
     attrib_logits: torch.Tensor
     dsva_outputs: list[DSVAOutputs]
     past_key_values: object | None = None
+    visual_evidence_logits: torch.Tensor | None = None
+    selector_outputs: list[TemporalSelection | None] | None = None
+
+
+def get_vis_status_token_id(tokenizer_or_processor) -> int | None:
+    """Return the token ID of <|vis_status|> if registered on the tokenizer/processor."""
+    tokenizer = getattr(tokenizer_or_processor, 'tokenizer', tokenizer_or_processor)
+    try:
+        tid = tokenizer.convert_tokens_to_ids(VIS_STATUS_TOKEN)
+        return int(tid) if tid is not None and int(tid) >= 0 else None
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def register_dsva_special_tokens(tokenizer_or_processor, base_model: nn.Module | None = None) -> tuple[int, int]:
-    """Register <|forensic_pad|> and <|context_pad|> on tokenizer/processor and resize frozen embeddings."""
+    """Register <|forensic_pad|>, <|context_pad|>, and <|vis_status|> and resize frozen embeddings."""
     tokenizer = getattr(tokenizer_or_processor, 'tokenizer', tokenizer_or_processor)
     existing = set(getattr(tokenizer, 'additional_special_tokens', []) or [])
-    to_add = [tok for tok in (FORENSIC_PAD_TOKEN, CONTEXT_PAD_TOKEN) if tok not in existing]
+    to_add = [tok for tok in (FORENSIC_PAD_TOKEN, CONTEXT_PAD_TOKEN, VIS_STATUS_TOKEN) if tok not in existing]
     if to_add:
         tokenizer.add_special_tokens({'additional_special_tokens': list(existing) + to_add})
     forensic_id = int(tokenizer.convert_tokens_to_ids(FORENSIC_PAD_TOKEN))
@@ -61,8 +75,7 @@ def register_dsva_special_tokens(tokenizer_or_processor, base_model: nn.Module |
         emb = base_model.get_input_embeddings()
         if len(tokenizer) > emb.weight.shape[0]:
             base_model.resize_token_embeddings(len(tokenizer))
-            # Newly added placeholder rows are always overwritten by masked_scatter with Z_for / Z_ctx,
-            # so keep token embeddings and lm_head frozen to save ~500M optimizer parameters.
+            # Keep token embeddings and lm_head frozen to save ~500M optimizer parameters.
             for param in base_model.get_input_embeddings().parameters():
                 param.requires_grad = False
             out_emb = base_model.get_output_embeddings()
@@ -122,6 +135,7 @@ class Qwen25VLWithDSVA(nn.Module):
         dsva_config: DSVAConfig | None = None,
         forensic_token_id: int | None = None,
         context_token_id: int | None = None,
+        vis_status_token_id: int | None = None,
         lora_rank: int = 16,
         lora_alpha: float = 32.0,
         lora_dropout: float = 0.05,
@@ -129,6 +143,8 @@ class Qwen25VLWithDSVA(nn.Module):
         lambda_attrib: float = 0.5,
         lambda_orth: float = 0.0,
         lambda_temp: float = 0.3,
+        lambda_visual_evidence: float = 0.5,
+        lambda_banner_inv: float = 0.0,
     ) -> None:
         super().__init__()
         self.base_model = base_model
@@ -156,6 +172,7 @@ class Qwen25VLWithDSVA(nn.Module):
 
         self.forensic_token_id = forensic_token_id
         self.context_token_id = context_token_id
+        self.vis_status_token_id = vis_status_token_id
         self.lora_rank = lora_rank
         self.lora_alpha = lora_alpha
         self.lora_dropout = lora_dropout
@@ -163,6 +180,8 @@ class Qwen25VLWithDSVA(nn.Module):
         self.lambda_attrib = float(lambda_attrib)
         self.lambda_orth = float(lambda_orth)
         self.lambda_temp = float(lambda_temp)
+        self.lambda_visual_evidence = float(lambda_visual_evidence)
+        self.lambda_banner_inv = float(lambda_banner_inv)
 
         # Apply LoRA exclusively to the Multimodal Language Transformer attention projections
         lang_module = getattr(self.base_model.model, 'language_model', self.base_model.model)
@@ -175,7 +194,7 @@ class Qwen25VLWithDSVA(nn.Module):
             dropout=lora_dropout,
         )
 
-        # Keep DSVA and post-LLM attribution head in float32 for numerical stability under AMP/bf16
+        # Keep DSVA, selector, and classification heads in float32 for numerical stability under AMP/bf16
         base_device = next(self.base_model.parameters()).device
         self.dsva = DSVAAdapter(self.dsva_config).to(device=base_device, dtype=torch.float32)
         self.attrib_head = nn.Sequential(
@@ -186,10 +205,33 @@ class Qwen25VLWithDSVA(nn.Module):
             nn.Linear(self.dsva_config.adapter_dim, 3),
         ).to(device=base_device, dtype=torch.float32)
 
+        # Causal video-only head read strictly at <|vis_status|> BEFORE overlays, audio, and web search.
+        # Two independent Yes/No logits: [visual_contradiction, visual_unsupported].
+        self.visual_evidence_head = nn.Sequential(
+            nn.LayerNorm(llm_dim),
+            nn.Linear(llm_dim, self.dsva_config.adapter_dim),
+            nn.GELU(),
+            nn.Dropout(self.dsva_config.dropout),
+            nn.Linear(self.dsva_config.adapter_dim, 2),
+        ).to(device=base_device, dtype=torch.float32)
+
+        self.temporal_selector: ClaimTemporalSelector | None = None
+        if dsva_config.use_temporal_selector:
+            self.temporal_selector = ClaimTemporalSelector(
+                scan_dim=vision_dim,
+                llm_dim=llm_dim,
+                selector_dim=dsva_config.selector_dim,
+                dropout=dsva_config.dropout,
+            ).to(device=base_device, dtype=torch.float32)
+
         if not dsva_config.enabled:
             self.dsva.requires_grad_(False)
             self.attrib_head.requires_grad_(False)
+            self.visual_evidence_head.requires_grad_(False)
+            if self.temporal_selector is not None:
+                self.temporal_selector.requires_grad_(False)
             self.lambda_attrib = self.lambda_orth = self.lambda_temp = 0.0
+            self.lambda_visual_evidence = self.lambda_banner_inv = 0.0
 
     @classmethod
     def from_pretrained(
@@ -215,11 +257,13 @@ class Qwen25VLWithDSVA(nn.Module):
             load_kwargs['attn_implementation'] = attn_implementation
         base_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_name_or_path, **load_kwargs)
         for_id, ctx_id = register_dsva_special_tokens(processor, base_model)
+        vis_id = get_vis_status_token_id(processor)
         wrapper = cls(
             base_model=base_model,
             dsva_config=dsva_config,
             forensic_token_id=for_id,
             context_token_id=ctx_id,
+            vis_status_token_id=vis_id,
             **kwargs,
         )
         return wrapper, processor
@@ -316,6 +360,16 @@ class Qwen25VLWithDSVA(nn.Module):
         auxiliary_video_pixels: Sequence[torch.Tensor | None] | None = None,
         auxiliary_temporal_masks: Sequence[torch.Tensor | None] | None = None,
         auxiliary_pixel_residuals: Sequence[torch.Tensor | None] | None = None,
+        claim_input_ids: Sequence[torch.Tensor | None] | None = None,
+        scan_features: Sequence[torch.Tensor | None] | None = None,
+        scan_times: Sequence[torch.Tensor | None] | None = None,
+        scan_unmasked_ratios: Sequence[torch.Tensor | None] | None = None,
+        temporal_selections: Sequence[TemporalSelection | None] | None = None,
+        banner_paired_context_pixels: Sequence[torch.Tensor | None] | None = None,
+        banner_paired_overlay_masks: Sequence[torch.Tensor | None] | None = None,
+        vis_status_indices: torch.LongTensor | None = None,
+        visual_evidence_targets: torch.Tensor | None = None,
+        visual_evidence_weights: torch.Tensor | None = None,
         pixel_residuals: Sequence[torch.Tensor | None] | None = None,
         overlay_masks: Sequence[torch.Tensor | None] | None = None,
         labels: torch.LongTensor | None = None,
@@ -335,8 +389,17 @@ class Qwen25VLWithDSVA(nn.Module):
             raise ValueError('forensic_token_id and context_token_id must be set before forward()')
 
         vl_model = self.base_model.model
-        inputs_embeds = vl_model.get_input_embeddings()(input_ids)
+        embed_layer = vl_model.get_input_embeddings()
+        inputs_embeds = embed_layer(input_ids)
         dsva_outputs: list[DSVAOutputs] = []
+        selector_outputs = list(temporal_selections) if temporal_selections is not None else [None]*input_ids.shape[0]
+        claim_embeds: list[torch.Tensor | None] = [None] * input_ids.shape[0]
+        if claim_input_ids is not None:
+            with torch.no_grad():
+                for idx, c_ids in enumerate(claim_input_ids):
+                    if c_ids is not None and c_ids.numel() > 0:
+                        emb_c = embed_layer(c_ids.to(inputs_embeds.device)).float()
+                        claim_embeds[idx] = emb_c.mean(dim=0).detach()
 
         if pixel_values_videos is not None:
             if video_grid_thw is None:
@@ -355,8 +418,9 @@ class Qwen25VLWithDSVA(nn.Module):
                     ctx_out = get_video_fn(context_pixel_values_videos, video_grid_thw)
                     context_vid_list = list(ctx_out.pooler_output if hasattr(ctx_out, 'pooler_output') else ctx_out)
 
-            # 1. Scatter native frozen Video-ViT tokens into <|video_pad|>
-            video_cat = torch.cat(vid_list, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            # Native tokens before the visual boundary must use the same clean view.
+            native_views = context_vid_list if self.dsva_config.enabled else vid_list
+            video_cat = torch.cat(native_views, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             video_token_id = int(self.base_model.config.video_token_id)
             video_mask_2d = input_ids == video_token_id
             n_vid_tokens = int(video_mask_2d.sum().item())
@@ -368,7 +432,7 @@ class Qwen25VLWithDSVA(nn.Module):
                 inputs_embeds = inputs_embeds.masked_scatter(
                     video_mask_2d.unsqueeze(-1).expand_as(inputs_embeds), video_cat)
 
-            # 2. Run trainable DSVA per video to extract Stream A (forensic) and Stream B (clean-scene) tokens
+            # 2. Run optional ClaimTemporalSelector + trainable claim-conditioned DSVA per video
             merge = int(self.base_model.config.vision_config.spatial_merge_size)
             for idx, v_feat in enumerate(vid_list if self.dsva_config.enabled else []):
                 t_i = int(video_grid_thw[idx, 0].item())
@@ -381,23 +445,48 @@ class Qwen25VLWithDSVA(nn.Module):
                     raise ValueError('pixel-mask mode needs separately masked frame patches')
                 ctx_features = context_vid_list[idx].view_as(tubelets)
                 adjacency = adjacent_tubelets[idx] if adjacent_tubelets is not None else None
-                dsva_outputs.append(self.dsva(tubelets, pixel_residuals=pix_i, overlay_mask=ovl_i,
-                                               context_features=ctx_features, adjacent_tubelets=adjacency))
+                c_emb = claim_embeds[idx] if idx < len(claim_embeds) else None
+
+                sel_out = selector_outputs[idx]
+                if self.temporal_selector is not None:
+                    if sel_out is None or scan_features is None or scan_features[idx] is None:
+                        raise ValueError('Run prepare_temporal_batch before forwarding selected video windows')
+                    if len(sel_out.selected_indices) != t_i:
+                        raise ValueError('Selected scan candidates do not match decoded windows')
+                    if (self.training and sel_out.soft_weights is not None and
+                            len(sel_out.selected_indices) < len(scan_features[idx])):
+                        # Biased straight-through proxy for the same candidate windows. Forward
+                        # values are the decoded clean features. Gradients reach all scan scores.
+                        proxy = sel_out.soft_weights @ scan_features[idx].to(
+                            device=ctx_features.device, dtype=sel_out.soft_weights.dtype)
+                        ctx_features = ctx_features + (proxy-proxy.detach())[:, None, :]
+
+                dsva_outputs.append(
+                    self.dsva(
+                        tubelets,
+                        pixel_residuals=pix_i,
+                        overlay_mask=ovl_i,
+                        context_features=ctx_features,
+                        adjacent_tubelets=adjacency,
+                        claim_embed=c_emb,
+                    )
+                )
 
             if dsva_outputs:
-                # 3. Scatter Stream A (Z_for) and Stream B (Z_ctx) into their dedicated placeholder spans
-                z_for_cat = torch.cat([o.forensic_llm_tokens for o in dsva_outputs], dim=0).to(
-                    device=inputs_embeds.device, dtype=inputs_embeds.dtype
-                )
-                for_mask_2d = input_ids == int(self.forensic_token_id)
-                if int(for_mask_2d.sum().item()) != z_for_cat.shape[0]:
-                    raise ValueError(
-                        f'Forensic token count ({int(for_mask_2d.sum().item())}) != Z_for ({z_for_cat.shape[0]})'
+                # 3. Scatter Stream A (if enabled) and Stream B (Z_ctx) into their dedicated placeholder spans
+                if self.dsva_config.use_forensic_stream:
+                    z_for_cat = torch.cat([o.forensic_llm_tokens for o in dsva_outputs], dim=0).to(
+                        device=inputs_embeds.device, dtype=inputs_embeds.dtype
                     )
-                inputs_embeds = inputs_embeds.masked_scatter(
-                    for_mask_2d.unsqueeze(-1).expand_as(inputs_embeds),
-                    z_for_cat,
-                )
+                    for_mask_2d = input_ids == int(self.forensic_token_id)
+                    if int(for_mask_2d.sum().item()) != z_for_cat.shape[0]:
+                        raise ValueError(
+                            f'Forensic token count ({int(for_mask_2d.sum().item())}) != Z_for ({z_for_cat.shape[0]})'
+                        )
+                    inputs_embeds = inputs_embeds.masked_scatter(
+                        for_mask_2d.unsqueeze(-1).expand_as(inputs_embeds),
+                        z_for_cat,
+                    )
 
                 z_ctx_cat = torch.cat([o.context_llm_tokens for o in dsva_outputs], dim=0).to(
                     device=inputs_embeds.device, dtype=inputs_embeds.dtype
@@ -456,7 +545,7 @@ class Qwen25VLWithDSVA(nn.Module):
         hidden_states = lm_outputs.last_hidden_state
         logits = self.base_model.lm_head(hidden_states)
 
-        # 5. Post-LLM 3-way Mechanism Attribution Head at pre-answer context boundary
+        # 5. Post-LLM Attribution Head at pre-answer boundary + Causal Video-Only Head at <|vis_status|>
         last_prompt_idx = self._resolve_prompt_last_indices(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -466,6 +555,23 @@ class Qwen25VLWithDSVA(nn.Module):
         batch_arange = torch.arange(hidden_states.shape[0], device=hidden_states.device)
         h_ctx = hidden_states[batch_arange, last_prompt_idx]  # [B, llm_dim]
         attrib_logits = self.attrib_head(h_ctx.float())       # [B, 3]
+
+        # Read causal video-only hidden state strictly at <|vis_status|> (BEFORE overlays, audio, web search)
+        vis_idx = None
+        if vis_status_indices is not None:
+            cand = vis_status_indices.to(device=hidden_states.device, dtype=torch.long)
+            if bool((cand >= 0).all()) and bool((cand < hidden_states.shape[1]).all()):
+                vis_idx = cand
+        elif self.vis_status_token_id is not None and input_ids.shape[1] > 1:
+            matches = (input_ids == int(self.vis_status_token_id))
+            if bool(matches.any(dim=1).all()):
+                vis_idx = matches.float().argmax(dim=1)
+        if vis_idx is not None and self.dsva_config.context_encoding == 'pixel-mask':
+            h_vis = hidden_states[batch_arange, vis_idx]
+            visual_evidence_logits = self.visual_evidence_head(h_vis.float())  # [B, 2]
+        else:
+            visual_evidence_logits = None
+
         # Context conflict depends on the actual claim, OCR, transcript, and evidence.
         for i, out in enumerate(dsva_outputs):
             if out.context_frame_features is not None:
@@ -496,7 +602,70 @@ class Qwen25VLWithDSVA(nn.Module):
             attrib_loss = (masked_binary_cross_entropy(attrib_logits, mechanism_targets, mechanism_weights)
                            if mechanism_targets is not None else gen_loss.new_zeros(()))
 
-            if dsva_outputs and authentic_pixels is not None:
+            if visual_evidence_logits is not None and visual_evidence_targets is not None:
+                vis_ev_loss = masked_binary_cross_entropy(
+                    visual_evidence_logits,
+                    visual_evidence_targets,
+                    visual_evidence_weights,
+                )
+            else:
+                vis_ev_loss = gen_loss.new_zeros(())
+
+            # Supervise selector null_logit on known visual_unsupported targets when selector is active
+            selector_null_terms = []
+            if selector_outputs and visual_evidence_targets is not None:
+                for i, sel in enumerate(selector_outputs):
+                    if sel is None:
+                        continue
+                    unsup_t = float(visual_evidence_targets[i, 1].item())
+                    unsup_w = float(visual_evidence_weights[i, 1].item()) if visual_evidence_weights is not None else 1.0
+                    if 0.0 <= unsup_t <= 1.0 and unsup_w > 0.0:
+                        selector_null_terms.append(
+                            unsup_w * F.binary_cross_entropy_with_logits(
+                                sel.null_logit.float(),
+                                sel.null_logit.new_tensor(unsup_t, dtype=torch.float32),
+                            )
+                        )
+            if selector_null_terms:
+                vis_ev_loss = vis_ev_loss + torch.stack(selector_null_terms).mean()
+
+            # Paired synthetic banner consistency loss (strictly when target claim is unchanged)
+            banner_inv_terms = []
+            if (
+                self.dsva_config.enabled
+                and dsva_outputs
+                and banner_paired_context_pixels is not None
+                and pixel_values_videos is not None
+            ):
+                for i, paired_pix in enumerate(banner_paired_context_pixels):
+                    if paired_pix is None or i >= len(dsva_outputs):
+                        continue
+                    with torch.no_grad():
+                        p_out = get_video_fn(paired_pix.to(inputs_embeds.device), video_grid_thw[i : i + 1])
+                        p_feat = list(p_out.pooler_output if hasattr(p_out, 'pooler_output') else p_out)[0].detach()
+                    t_i = int(video_grid_thw[i, 0].item())
+                    paired_tubelets = p_feat.view(t_i, -1, self.dsva_config.vision_dim)
+                    p_ovl = (
+                        banner_paired_overlay_masks[i]
+                        if banner_paired_overlay_masks is not None and i < len(banner_paired_overlay_masks)
+                        else None
+                    )
+                    c_emb = claim_embeds[i] if i < len(claim_embeds) else None
+                    paired_dsva = self.dsva(
+                        paired_tubelets,
+                        overlay_mask=p_ovl,
+                        context_features=paired_tubelets,
+                        claim_embed=c_emb,
+                    )
+                    banner_inv_terms.append(
+                        F.mse_loss(
+                            paired_dsva.context_llm_tokens.float(),
+                            dsva_outputs[i].context_llm_tokens.detach().float(),
+                        )
+                    )
+            banner_inv_loss = torch.stack(banner_inv_terms).mean() if banner_inv_terms else gen_loss.new_zeros(())
+
+            if dsva_outputs and self.dsva_config.use_forensic_stream and authentic_pixels is not None:
                 orth_loss, orth_metrics = compute_orthogonality_and_invariance_loss(
                     dsva_outputs,
                     authentic_pixels.to(device=attrib_logits.device),
@@ -512,30 +681,33 @@ class Qwen25VLWithDSVA(nn.Module):
                     verdict_targets=verdict_targets.to(device=attrib_logits.device),
                     mechanism_targets=mechanism_targets.to(device=attrib_logits.device),
                     temporal_masks=t_masks,
-                    visual_targets=visual_targets,
+                    visual_targets=visual_targets if self.dsva_config.use_forensic_stream else None,
                     mechanism_weights=mechanism_weights,
                 )
             else:
                 temp_loss = gen_loss.new_zeros(())
 
             auxiliary_losses = []
-            for i, pixels in enumerate(auxiliary_video_pixels or []):
-                if pixels is None:
-                    continue
-                with torch.no_grad():
-                    aux = get_video_fn(pixels.to(inputs_embeds.device), video_grid_thw[i:i+1])
-                    aux = list(aux.pooler_output if hasattr(aux, 'pooler_output') else aux)[0]
-                t_i = int(video_grid_thw[i, 0])
-                aux_out = self.dsva(aux.view(t_i, -1, self.dsva_config.vision_dim),
-                                    pixel_residuals=auxiliary_pixel_residuals[i])
-                auxiliary_losses.append(F.binary_cross_entropy_with_logits(
-                    aux_out.forensic_tubelet_logits.float(),
-                    auxiliary_temporal_masks[i].to(inputs_embeds.device).float()))
+            if self.dsva_config.use_forensic_stream:
+                for i, pixels in enumerate(auxiliary_video_pixels or []):
+                    if pixels is None:
+                        continue
+                    with torch.no_grad():
+                        aux = get_video_fn(pixels.to(inputs_embeds.device), video_grid_thw[i:i+1])
+                        aux = list(aux.pooler_output if hasattr(aux, 'pooler_output') else aux)[0]
+                    t_i = int(video_grid_thw[i, 0])
+                    aux_out = self.dsva(aux.view(t_i, -1, self.dsva_config.vision_dim),
+                                        pixel_residuals=auxiliary_pixel_residuals[i])
+                    auxiliary_losses.append(F.binary_cross_entropy_with_logits(
+                        aux_out.forensic_tubelet_logits.float(),
+                        auxiliary_temporal_masks[i].to(inputs_embeds.device).float()))
             if auxiliary_losses:
                 temp_loss = temp_loss + torch.stack(auxiliary_losses).mean()
             loss = (
                 gen_loss
                 + self.lambda_attrib * attrib_loss
+                + self.lambda_visual_evidence * vis_ev_loss
+                + self.lambda_banner_inv * banner_inv_loss
                 + self.lambda_orth * orth_loss
                 + self.lambda_temp * temp_loss
             )
@@ -551,6 +723,8 @@ class Qwen25VLWithDSVA(nn.Module):
                     'loss_verdict': float(verdict_loss.detach()),
                     'loss_explanation': float(explanation_loss.detach()),
                     'loss_attrib': float(attrib_loss.detach().item()),
+                    'loss_visual_evidence': float(vis_ev_loss.detach().item()),
+                    'loss_banner_inv': float(banner_inv_loss.detach().item()),
                     'loss_orth': float(orth_loss.detach().item()),
                     'loss_temp': float(temp_loss.detach().item()),
                     **orth_metrics,
@@ -564,6 +738,8 @@ class Qwen25VLWithDSVA(nn.Module):
             attrib_logits=attrib_logits,
             dsva_outputs=dsva_outputs,
             past_key_values=lm_outputs.past_key_values,
+            visual_evidence_logits=visual_evidence_logits,
+            selector_outputs=selector_outputs or None,
         )
 
     @torch.no_grad()
@@ -622,7 +798,7 @@ class Qwen25VLWithDSVA(nn.Module):
             if p_last is not None:
                 p_last = p_last.to(device)
 
-            # Prefill pass: computes post-LLM attrib_logits, DSVA temporal logits, and initial KV cache
+            # Prefill pass: computes causal video-only logits, post-LLM attrib_logits, DSVA curves, and KV cache
             prefill = self.forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -634,12 +810,24 @@ class Qwen25VLWithDSVA(nn.Module):
                                              if batch.get('context_pixel_values_videos') is not None else None),
                 adjacent_tubelets=batch.get('adjacent_tubelets'),
                 video_tubelet_times=batch.get('video_tubelet_times'),
+                claim_input_ids=batch.get('claim_input_ids'),
+                scan_features=batch.get('scan_features'),
+                scan_times=batch.get('scan_times'),
+                scan_unmasked_ratios=batch.get('scan_unmasked_ratios'),
+                temporal_selections=batch.get('temporal_selections'),
+                vis_status_indices=batch.get('vis_status_indices'),
                 pixel_residuals=batch.get('pixel_residuals'),
                 overlay_masks=batch.get('overlay_masks'),
                 prompt_last_indices=p_last,
                 use_cache=True,
             )
             attrib_probs = torch.sigmoid(prefill.attrib_logits).cpu()  # [B, 3]
+            vis_ev_probs = (
+                torch.sigmoid(prefill.visual_evidence_logits).cpu()
+                if prefill.visual_evidence_logits is not None
+                else None
+            )
+            sel_outs = prefill.selector_outputs or []
             dsva_outs = prefill.dsva_outputs
             past_kv = prefill.past_key_values
 
@@ -696,6 +884,19 @@ class Qwen25VLWithDSVA(nn.Module):
                     if b < len(dsva_outs)
                     else []
                 )
+                vis_p = (
+                    {
+                        'visual_contradiction': round(float(vis_ev_probs[b, 0].item()), 4),
+                        'visual_unsupported': round(float(vis_ev_probs[b, 1].item()), 4),
+                    }
+                    if vis_ev_probs is not None and self.dsva_config.enabled
+                    else {}
+                )
+                null_p = (
+                    round(float(sel_outs[b].null_prob.item()), 4)
+                    if b < len(sel_outs) and sel_outs[b] is not None
+                    else None
+                )
                 results.append({
                     'verdict': parsed['verdict'],
                     'active_mechanisms': parsed['active_mechanisms'],
@@ -709,6 +910,10 @@ class Qwen25VLWithDSVA(nn.Module):
                         'visual_forensic': probs_b[1],
                         'cross_modal': probs_b[2],
                     } if self.dsva_config.enabled else {},
+                    'visual_evidence_probs': vis_p,
+                    'selector_null_prob': null_p,
+                    'selected_scan_indices': (sel_outs[b].selected_indices.detach().cpu().tolist()
+                                              if b < len(sel_outs) and sel_outs[b] is not None else []),
                     'forensic_tubelet_probs': for_scores,
                     'context_tubelet_probs': ctx_scores,
                     'context_attention_mass': attn_mass,
@@ -735,6 +940,7 @@ class Qwen25VLWithDSVA(nn.Module):
             'dsva_config': self.dsva_config.to_dict(),
             'forensic_token_id': self.forensic_token_id,
             'context_token_id': self.context_token_id,
+            'vis_status_token_id': self.vis_status_token_id,
             'lora_rank': self.lora_rank,
             'lora_alpha': self.lora_alpha,
             'lora_dropout': self.lora_dropout,
@@ -742,6 +948,8 @@ class Qwen25VLWithDSVA(nn.Module):
             'lambda_attrib': self.lambda_attrib,
             'lambda_orth': self.lambda_orth,
             'lambda_temp': self.lambda_temp,
+            'lambda_visual_evidence': self.lambda_visual_evidence,
+            'lambda_banner_inv': self.lambda_banner_inv,
             'parameter_summary': self.parameter_summary(),
         }
         from ..video.data import write_json

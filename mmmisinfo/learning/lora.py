@@ -91,7 +91,15 @@ def trainable_parameter_summary(model: nn.Module) -> dict:
     """Count frozen and trainable parameters grouped by architectural component."""
     total = 0
     trainable = 0
-    groups = {'dsva': 0, 'lora': 0, 'attrib_head': 0, 'embeddings': 0, 'other_trainable': 0}
+    groups = {
+        'dsva': 0,
+        'temporal_selector': 0,
+        'lora': 0,
+        'attrib_head': 0,
+        'visual_evidence_head': 0,
+        'embeddings': 0,
+        'other_trainable': 0,
+    }
     for name, param in model.named_parameters():
         count = param.numel()
         total += count
@@ -99,10 +107,14 @@ def trainable_parameter_summary(model: nn.Module) -> dict:
             trainable += count
             if 'dsva' in name:
                 groups['dsva'] += count
+            elif 'temporal_selector' in name:
+                groups['temporal_selector'] += count
             elif 'lora_' in name:
                 groups['lora'] += count
             elif 'attrib_head' in name:
                 groups['attrib_head'] += count
+            elif 'visual_evidence_head' in name:
+                groups['visual_evidence_head'] += count
             elif 'embed' in name or 'special_token' in name:
                 groups['embeddings'] += count
             else:

@@ -7,9 +7,10 @@ name = "mmmisinfo"
 version = "0.1.0"
 description = "Multimodal misinformation verification with fixed models and tools"
 requires-python = ">=3.10"
-dependencies = ["certifi", "opencv-python-headless", "Pillow", "tzdata", "trafilatura>=2.0,<3"]
+dependencies = ["certifi", "opencv-python-headless", "Pillow>=10.1", "tzdata", "trafilatura>=2.0,<3"]
 
 [project.optional-dependencies]
+ocr = ["easyocr>=1.7,<2"]
 learning = [
   "numpy>=1.26",
   "torch>=2.4,<3",

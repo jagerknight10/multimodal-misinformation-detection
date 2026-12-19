@@ -413,18 +413,41 @@ def load_groundlie360(annotations, video_root, split=None):
             raw_types = ast.literal_eval(raw_types) if raw_types.startswith('[') else [raw_types]
         fake_types = {str(t).strip().lower().replace('-', '_').replace(' ', '_')
                       for t in raw_types}
+        known_gl_types = {
+            'false_title', 'false_speech', 'factual_distortion',
+            'temporal_edit', 'temporal_manipulation', 'cgi', 'spatial_manipulation',
+            'contradictory_content', 'unsupported_content',
+        }
+        has_known_types = bool(fake_types & known_gl_types)
         if verdict == 'real':
             mech = [0, 0, 0]
-        elif fake_types & {'false_title', 'false_speech', 'factual_distortion', 'temporal_edit', 'temporal_manipulation', 'cgi', 'spatial_manipulation', 'contradictory_content', 'unsupported_content'}:
+            vis_contradicts = 0.0
+            # Real news clips may still use generic B-roll; do not assume visual support without audit.
+            vis_unsupported = None
+        elif has_known_types:
             mech = [int(bool(fake_types & {'false_title', 'false_speech', 'factual_distortion'})),
                     int(bool(fake_types & {'temporal_edit', 'temporal_manipulation', 'cgi', 'spatial_manipulation'})),
                     int(bool(fake_types & {'contradictory_content', 'unsupported_content'}))]
+            # Keep contradictory and unsupported as two independent non-exclusive binary targets.
+            vis_contradicts = float('contradictory_content' in fake_types)
+            vis_unsupported = float('unsupported_content' in fake_types)
         else:
             mech = [None, None, None]
+            vis_contradicts = None
+            vis_unsupported = None
         visual = visual_provenance(row)
         if fake_types & {'temporal_edit', 'temporal_manipulation', 'cgi', 'spatial_manipulation'}:
             visual = 1.0
         authentic_pixels = None if visual is None else visual == 0
+        disputed_spans = {
+            key: row.get(key)
+            for key in (
+                'contradictory_content_span', 'contradictory_span',
+                'unsupported_content_span', 'unsupported_span',
+                'false_title_span', 'false_speech_span', 'third_level_annotation',
+            )
+            if row.get(key) not in (None, '', [])
+        }
         spans = []
         raw_spans = row.get('temporal_spans') or row.get('temporal_grounding') or []
         if isinstance(raw_spans, str):
@@ -448,6 +471,12 @@ def load_groundlie360(annotations, video_root, split=None):
             'claim': claim,
             'expected_verdict': verdict,
             'mechanism_targets': mech,
+            'visual_contradiction_target': vis_contradicts,
+            'visual_unsupported_target': vis_unsupported,
+            'visual_evidence_targets': [vis_contradicts, vis_unsupported],
+            'visual_evidence_weights': [float(vis_contradicts is not None), float(vis_unsupported is not None)],
+            'fake_types': sorted(fake_types),
+            'disputed_text_spans': disputed_spans,
             'authentic_pixels': authentic_pixels,
             'visual_manipulation_target': visual,
             'mechanism_source': 'annotation',

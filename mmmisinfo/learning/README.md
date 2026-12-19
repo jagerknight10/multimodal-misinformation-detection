@@ -2,7 +2,7 @@
 
 Dataset downloads, model-weight downloads, data preparation, GPU checks, and training belong on the cluster. Do not run them in the local workspace. Local checks are limited to static checks and tests that do not train a model.
 
-The primary model is Qwen2.5-VL with DSVA and LoRA. Qwen3-VL and D-SEGN are outside this implementation. Prediction improvements remain an experimental question.
+The primary model is Qwen2.5-VL with a claim-conditioned window selector, DSVA and LoRA. Qwen3-VL and D-SEGN are outside this implementation. Prediction improvements remain an experimental question.
 
 ## Corrected supervision
 
@@ -13,6 +13,9 @@ The manifest separates these fields:
 | `expected_verdict` | Whether the claim-media report is real or fake | Not permitted for supervised rows |
 | `mechanism_targets` | Three deception targets: textual, visual-forensic, cross-modal | `null` for each unknown target |
 | `mechanism_weights` | Reliability of each known target | `0` |
+| `visual_evidence_targets` | Independent contradiction and unsupported-content targets | `[null, null]` |
+| `visual_evidence_weights` | Reliability of the two visual targets | `[0, 0]` |
+| `scan_cache_path` | Version 2 scan cache for learned window selection | Required when selection is enabled |
 | `visual_manipulation_target` | Known synthesis or visual manipulation, independent of truth | `null` |
 | `visual_synthesis`, `visual_edit` | Optional separate provenance annotations | `null` |
 | `authentic_pixels` | Optional explicit provenance annotation | `null` |
@@ -26,19 +29,31 @@ Verdict, explanation, mechanism, and temporal losses are separate. Unknown mecha
 
 ## Video processing
 
-Raw videos take priority over old frame caches. The sampler selects adjacent source-frame pairs across the video. Residuals use adjacent frames, and sampled windows retain their exact timestamps. Temporal differences across distant sampled windows are disabled. Sparse or undated caches remain usable for classification, but do not supply invented timestamps or adjacent-frame residuals.
+The selector reads compact, banner-masked scan features and a mean claim embedding. It chooses source anchors before the source video is decoded for Qwen. Eight anchors normally produce sixteen adjacent source frames. A biased soft-feature proxy connects the loss to the same candidate windows during training. This approximates the discrete selection gradient. It needs a cluster gradient check and comparison against uniform sampling.
 
-The default `pixel-mask` context path obscures overlay patches before a separate frozen visual encoding. The original frames remain available for forensic processing. OCR text remains a separate, unverified assertion channel. The context conflict head is conditioned on the final multimodal prompt state, so its output can depend on the claim and evidence.
+The selected windows retain source indices and times computed from source frame rate. Variable-frame-rate recordings need a decoder-timestamp audit before precise localization claims. Native-resolution OCR is collected on the scan candidates. Selection and uniform-sampling controls use that same candidate pool, so OCR boxes align with the anchors. Masks are pooled across each adjacent pair. There is no optical-flow tracker or guarantee of correct text origin.
 
-Original video tokens are retained by default. This is intentional and does not establish that the whole verifier is independent of overlays. Compare `--context-encoding feature-mask` and `--no-native-video-tokens` on the cluster. Overlay detection remains a heuristic; a static sign can resemble an overlay, and moving overlays can be missed. Audit masks before making robustness claims.
+The small banner classifier uses synthetic word-sized positives and matched negative sizes. Conservative moving OCR detections from training clips supply additional weak scene-text negatives. They can contain moving overlays. Audit this boundary on held-out clips. An optional training-only audited-box file remains supported. The scan job never trains this helper implicitly.
 
-Synthetic splice augmentation is off by default. When enabled, it supervises an auxiliary visual branch only. It does not change the host verdict, transcript, OCR, or verification rationale.
+In pixel-mask mode, native video tokens before the visual boundary come from masked frames. In-scene OCR and the claim precede `<|vis_status|>`. Overlay text, speech and search follow it. The optional original-view forensic summary also follows it. Feature-mask mode remains an ablation and does not expose the visual-evidence head as a clean-scene measurement.
+
+The two visual outputs are independent scores for contradictory and unsupported content. Both may apply to different clauses. Generic B-roll can be truthful or false. Unknown labels stay unknown. The null score uses the same sigmoid definition for loss and output. It is an auxiliary unsupported-content score, without an automatic resampling or abstention policy.
+
+The context temporal loss requires an actual conflict-interval annotation. A cross-modal flag, including FakeVV title changes or GroundLie360 unsupported content, does not create a positive interval target. Explicit visual-provenance supervision remains available for the optional forensic branch.
+
+Occlusion stability defaults to zero. `--lambda-occlusion-stability` is an alias for `--lambda-banner-inv`. If enabled with `--banner-aug-prob`, it matches adapter summaries under an extra grey mask. It does not demonstrate resistance to misleading banner text. A random mask can remove valid evidence, so evaluate this optional regularizer separately. There is no second paired 7B training pass.
+
+Context dropout also defaults to zero. When enabled on a visually labelled example, the dropped example trains visual auxiliary objectives only. Its verdict, mechanism and explanation losses are masked so missing search/audio cannot supervise unsupported findings.
+
+Mean claim embeddings remain the lightweight relevance query. Full ordered claim tokens reach Qwen for reasoning. The mean query loses word order, which remains a limitation to test.
+
+Keep the current Qwen features and single relaxation temperature for the first experiment. The temperature controls the soft backward approximation. Hard training choices use scores plus fixed Gumbel noise, and evaluation uses deterministic top-k. A second sampling temperature is optional. The exact cached-feature gradient proxy is an experimental adaptation, not a reproduction of Q-Frame.
 
 ## Cluster workflow
 
 Run all commands in this section on the cluster.
 
-Install the project with its learning dependencies in a cluster environment. Transformers is pinned to 5.15.0 because the wrapper uses its model API. The local verification environment used PyTorch 2.13.0; CUDA execution and peak GPU memory still need cluster validation. Do not assume a 24 GB GPU will fit a full training step.
+Install `.[learning,ocr]` and `pytest` on a CPU compute node. Stage Qwen and EasyOCR weights on the cluster before the offline GPU jobs. Transformers is pinned to 5.15.0 because the wrapper uses its model API. The local verification environment used PyTorch 2.13.0; CUDA execution and peak GPU memory still need cluster validation. Do not assume a 24 GB GPU will fit a full training step.
 
 Prepare raw data and stage the Qwen model weights on the cluster using the applicable dataset access conditions. Use official training, validation, and test membership. A `--split` request fails if annotation rows have no split membership; it never selects the same unsplit rows for both train and test.
 
@@ -82,7 +97,7 @@ Prepare raw data and stage the Qwen model weights on the cluster using the appli
 
    Without an eligible grounded explanation, the row still supplies its verdict and any independent annotations. The exporter does not invent a filler rationale. Rebuild legacy distillation files from the prepared source manifest; old route-derived labels are not migrated silently.
 
-   The preparation script `scripts/slurm/01_prepare_and_distill.sbatch` accepts a calibration JSON as argument 6 and an optional per-example audit JSONL as argument 7. If a teacher directory is supplied without either review file, the job generates teacher outputs and stops before export. Complete the review and run the export command above. With no teacher directory, the script exports dataset verdicts and available independent annotations.
+   The preparation script accepts calibration as argument 6. Without calibration it exports verdicts and independent annotations with zero teacher weights and prints a notice. Per-example audits remain available through `export-distill --teacher-audit`. Teacher explanations are optional for the first selector experiment. Recheck visual findings before reusing them when selected windows change.
 
 5. Check source, event, content, and near-duplicate overlap before training:
 
@@ -94,26 +109,28 @@ Prepare raw data and stage the Qwen model weights on the cluster using the appli
 
    Fingerprint the test manifest in the same way. Exact content overlaps stop the run. Perceptual matches are approximate candidates for review, not automatic deletions. Event overlaps require an explicit `--allow-event-overlap` when reproducing a protocol that permits them. Review the recorded supervision coverage: verdict-only rows do not establish forensic or mechanism accuracy.
 
-6. Make `logs/` before submitting jobs. Run the short GPU check first:
+6. Complete the scan preparation described below for each split. Make `logs/` before submitting jobs. Run the short GPU check first:
 
    ```bash
    mkdir -p logs
-   sbatch scripts/slurm/00_check_learning_gpu.sbatch train_checked.jsonl val_checked.jsonl output/dsva_gpu_check
+   sbatch scripts/slurm/00_check_learning_gpu.sbatch train_scanned.jsonl val_scanned.jsonl output/dsva_gpu_check Qwen/Qwen2.5-VL-7B-Instruct output/banner_clf.pt
    ```
 
-   Inspect finite losses, gradients, generation, elapsed time, and peak GPU memory before a full allocation. Then compare an ordinary LoRA control with DSVA using identical training examples, frames, evidence, and seeds:
+   Supply scanned manifests and the fixed banner checkpoint. The job first runs the offline component tests and the checkpoint-resume test on the cluster. The component tests check that verdict loss reaches the selector independently of auxiliary losses. It then runs two real-backbone steps with `--check-gradients`, which requires finite, nonzero LoRA, DSVA, selector, and frame-score gradients and no gradients on frozen parameters. This diagnostic is off during ordinary training. Each selected smoke-training example must have more than eight scan candidates so selection has an actual choice. The job reloads the checkpoint for evaluation and fails if either prediction is invalid or selected source indices are missing. Inspect the component gradient norms, elapsed time, and peak GPU memory before a full allocation. These checks establish execution and gradient flow; they do not establish useful frame selection. Then compare an ordinary LoRA control with DSVA using the same candidate frame pool, training examples, evidence and seeds. The selector changes which windows are read. Report that difference and the cost of the scan. Add a uniform-window DSVA control to isolate selection.
 
    ```bash
-   python3 -m mmmisinfo.learning train --train-manifest train_checked.jsonl --val-manifest val_checked.jsonl --output-dir output/lora_control --lora-only
-   python3 -m mmmisinfo.learning train --train-manifest train_checked.jsonl --val-manifest val_checked.jsonl --output-dir output/dsva
+   python3 -m mmmisinfo.learning train --train-manifest train_scanned.jsonl --val-manifest val_scanned.jsonl --output-dir output/lora_control --lora-only --banner-classifier output/banner_clf.pt
+   python3 -m mmmisinfo.learning train --train-manifest train_scanned.jsonl --val-manifest val_scanned.jsonl --output-dir output/dsva --banner-classifier output/banner_clf.pt --no-forensic-stream --use-temporal-selector
    ```
 
    LoRA-only mode trains no DSVA or attribution-head parameters. Use separate output paths for controls. Checkpoints include adapter weights, optimizer, scheduler, scaler, RNG state, preprocessing, and a deterministic data cursor. Resume with `--resume-from output/dsva/last` and the original settings.
 
+   The training Slurm script accepts an optional resume checkpoint as argument 6, after the base model. For example, use the original manifests and output directory with arguments `train_scanned.jsonl val_scanned.jsonl output/dsva output/banner_clf.pt Qwen/Qwen2.5-VL-7B-Instruct output/dsva/last`. Keep the original training settings when resuming.
+
 7. Evaluate the selected checkpoint on the untouched test set:
 
    ```bash
-   python3 -m mmmisinfo.learning eval --manifest test_checked.jsonl --checkpoint-dir output/dsva/best --output results/dsva_test.jsonl
+   python3 -m mmmisinfo.learning eval --manifest test_scanned.jsonl --checkpoint-dir output/dsva/best --banner-classifier output/banner_clf.pt --output results/dsva_test.jsonl
    ```
 
    Evaluation inherits training preprocessing. Invalid outputs remain invalid and count against full-cohort accuracy. Known, independent labels are used for mechanism metrics; unknown or teacher-only labels are excluded. Saved valid predictions resume without repeat inference when the model and inputs match.
@@ -133,5 +150,47 @@ Static local checks:
 ```bash
 python3 -m compileall -q mmmisinfo/learning mmmisinfo/video
 python3 -m mmmisinfo.learning --help
-bash -n scripts/slurm/00_check_learning_gpu.sbatch scripts/slurm/01_prepare_and_distill.sbatch scripts/slurm/02_train_dsva_gpu.sbatch scripts/slurm/03_eval_dsva_gpu.sbatch
+bash -n scripts/slurm/*.sbatch
 ```
+
+## Scan preparation for the revised model
+
+Run these commands on the cluster after making source-separated manifests. Training records must explicitly have `split` set to `train`. Fix the banner checkpoint before scanning validation or test data. The standard backend is EasyOCR. Its weights must already be cached for offline jobs.
+
+```bash
+python3 -m mmmisinfo.learning train-banner-clf --manifest train_frozen.jsonl --output output/banner_clf.pt --ocr-backend easyocr
+sbatch scripts/slurm/01b_scan_and_banner_gpu.sbatch train_frozen.jsonl train_scanned.jsonl data/video/scan_train output/banner_clf.pt
+sbatch scripts/slurm/01b_scan_and_banner_gpu.sbatch val_frozen.jsonl val_scanned.jsonl data/video/scan_val output/banner_clf.pt
+```
+
+For a teacher-labelled training manifest, scan that training manifest instead. The cache stores video and banner hashes, encoder revision, resolution, scan rate and OCR backend. A changed cache configuration triggers a rebuild. Any failed scan stops the job and records its cause in the output manifest. Training with `--use-temporal-selector` requires complete caches and source videos.
+
+Preflight reports positive, negative and unknown visual-label coverage by split and dataset. Mix GroundLie360 with FakeVV for the visual-evidence experiment. Use `--lambda-visual-evidence 0` in a FakeVV-only ablation. The training subset size and dataset mixture remain experiment choices.
+
+```bash
+python3 -m mmmisinfo.learning train --train-manifest train_scanned.jsonl --val-manifest val_scanned.jsonl --output-dir output/dsva_selected --banner-classifier output/banner_clf.pt --no-forensic-stream --use-temporal-selector --lambda-occlusion-stability 0 --context-dropout-prob 0
+```
+
+Pass the same classifier with `eval --banner-classifier`. Its hash is saved in the checkpoint. Evaluation identity also includes scan-cache bytes. Use a new output file after changing preprocessing. Exact optimizer resumption preserves its recorded inputs and configuration. New experiments use separate output directories.
+
+## Paired banner evaluation
+
+On an evaluation subset, add `evaluation_banner_text` to each record with a checked conflicting banner. Keep the target claim fixed. Rendering produces clean, blank-banner and text-banner conditions using the same codec. It retains frozen speech/search and reruns OCR through the normal scan path. Do not use the synthetic boxes as oracle detector inputs.
+
+```bash
+python3 -m mmmisinfo.learning make-banner-pairs --manifest banner_eval_sources.jsonl --video-dir data/video/banner_eval --output banner_eval_pairs.jsonl
+sbatch scripts/slurm/01b_scan_and_banner_gpu.sbatch banner_eval_pairs.jsonl banner_eval_scanned.jsonl data/video/banner_scan output/banner_clf.pt
+python3 -m mmmisinfo.learning eval --manifest banner_eval_scanned.jsonl --checkpoint-dir output/dsva_selected/best --banner-classifier output/banner_clf.pt --output results/banner_eval.jsonl
+```
+
+The summary gives accuracy for each condition, errors introduced by text among blank-banner-correct cases, and groups correct in all conditions. Invalid predictions count as errors. The blank banner has the same background color and area as the text banner. This helps isolate text effects from occlusion. Visual labels on altered clips are left unknown because a banner can cover deciding evidence. These commands write videos and run inference only on the cluster. Rendering replaces the audio stream, while verification uses the same saved transcript in every condition. Verify that each edited example preserves the intended target-claim task.
+
+## Local verification without training
+
+The new control-flow suite uses mocked neural components and mock media calls. It covers selected source indices, clean native tokens, missing scans, cache changes, dropout masks, null scores, helper split checks and paired metrics.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest -q -p no:cacheprovider mmmisinfo/learning/test_revision_wiring.py
+```
+
+Model and media checks in `test_v2_components.py` require `DSVA_RUN_CLUSTER_TESTS=1`. Run them on the cluster. The older integration test files also contain training and media preparation. Do not run their full suites locally.

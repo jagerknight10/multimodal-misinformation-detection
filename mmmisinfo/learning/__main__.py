@@ -10,10 +10,22 @@ from pathlib import Path
 from collections import Counter
 
 from ..video.data import read_rows, write_json, write_rows
-from .eval_dsva import run_evaluation_from_checkpoint
-from .teacher_distill import export_distillation_manifest, calibrate_teacher_reliability
-from .leak_filter import filter_record_evidence
 from .audit import audit_splits, fingerprint_media
+from .banner_detector import (
+    BannerClassifier,
+    compute_ocr_box_features,
+    extract_native_ocr_boxes,
+    make_banner_evaluation_pairs,
+    render_synthetic_banner_on_frames,
+    synthetic_word_boxes,
+    train_banner_classifier_from_samples,
+)
+from .dataset import sample_record_video
+from .eval_dsva import run_evaluation_from_checkpoint
+from .leak_filter import filter_record_evidence
+from .overlay_mask import OCRBox
+from .teacher_distill import calibrate_teacher_reliability, export_distillation_manifest
+from .temporal_selector import extract_and_cache_video_scan, make_qwen_vit_frame_encoder
 from .train_dsva import DSVATrainConfig, run_training_from_manifests
 
 
@@ -65,6 +77,43 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument('--output', required=True, help='Combined output manifest JSONL')
     merge.add_argument('--seed', type=int, default=42, help='Deterministic shuffle seed')
 
+    # 1c. train-banner-clf
+    bclf = sub.add_parser(
+        'train-banner-clf',
+        help='Train lightweight BannerClassifier from exact synthetic banner boxes (+ optional audited real boxes)',
+    )
+    bclf.add_argument('--manifest', required=True, help='Training video manifest JSONL')
+    bclf.add_argument('--output', required=True, help='Output banner_clf.pt checkpoint path')
+    bclf.add_argument('--max-videos', type=int, default=300)
+    bclf.add_argument('--num-frames', type=int, default=16)
+    bclf.add_argument('--audited-boxes', help='Optional JSONL of human-audited real OCR boxes with is_banner (0/1)')
+    bclf.add_argument('--seed', type=int, default=42)
+    bclf.add_argument('--ocr-backend', choices=('paddleocr', 'easyocr'), default='easyocr')
+
+    # 1d. scan-videos
+    scan = sub.add_parser(
+        'scan-videos',
+        help='Extract native-res OCR boxes + banner-free 1 fps fp16 scan caches (<= 300 frames/video)',
+    )
+    scan.add_argument('--manifest', required=True, help='Input manifest JSONL with video_path')
+    scan.add_argument('--output', required=True, help='Output manifest JSONL with scan_cache_path attached')
+    scan.add_argument('--cache-dir', required=True, help='Directory to store compact .pt scan caches')
+    scan.add_argument('--model', default='Qwen/Qwen2.5-VL-7B-Instruct', help='Base Qwen2.5-VL model for frozen ViT scan')
+    scan.add_argument('--model-revision', help='Optional Hugging Face commit pin')
+    scan.add_argument('--banner-classifier', help='Optional trained banner_clf.pt checkpoint')
+    scan.add_argument('--ocr-backend', choices=('auto', 'paddleocr', 'easyocr', 'none'), default='easyocr')
+    scan.add_argument('--scan-fps', type=float, default=1.0)
+    scan.add_argument('--max-scan-frames', type=int, default=300)
+    scan.add_argument('--image-size', type=int, default=224)
+    scan.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'), default='bf16')
+
+    pairs = sub.add_parser('make-banner-pairs', help='Cluster-only paired evaluation rendering with a neutral-occlusion control')
+    pairs.add_argument('--manifest', required=True)
+    pairs.add_argument('--output', required=True, help='Output manifest for all three conditions')
+    pairs.add_argument('--video-dir', required=True)
+    pairs.add_argument('--banner-text', help='Default conflicting banner. Otherwise set evaluation_banner_text per row.')
+    pairs.add_argument('--seed', type=int, default=42)
+
     # 2. train
     train = sub.add_parser('train', help='Train DSVA + LoRA + post-LLM attribution on Qwen2.5-VL')
     train.add_argument('--train-manifest', required=True, help='Training JSONL manifest')
@@ -85,7 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument('--lambda-attrib', type=float, default=0.5)
     train.add_argument('--lambda-orth', type=float, default=0.0)
     train.add_argument('--lambda-temp', type=float, default=0.3)
+    train.add_argument('--lambda-visual-evidence', type=float, default=0.5)
+    train.add_argument('--lambda-banner-inv', '--lambda-occlusion-stability', dest='lambda_banner_inv', type=float, default=0.0,
+                       help='Optional consistency under an extra grey occlusion. This is not banner-text supervision.')
     train.add_argument('--splice-prob', type=float, default=0.0, help='Auxiliary splice localization only; never changes verdicts')
+    train.add_argument('--context-dropout-prob', type=float, default=0.0, help='Randomly drop audio+search during training so video branch learns')
+    train.add_argument('--banner-aug-prob', type=float, default=0.0, help='Paired synthetic banner consistency prob during training')
+    train.add_argument('--banner-classifier', help='Optional trained banner_clf.pt checkpoint')
     train.add_argument('--max-text-tokens', type=int, default=768)
     train.add_argument('--batch-size', type=int, default=1)
     train.add_argument('--grad-accum-steps', type=int, default=8)
@@ -107,7 +162,12 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument('--allow-event-overlap', action='store_true')
     train.add_argument('--context-encoding', choices=['pixel-mask', 'feature-mask'], default='pixel-mask')
     train.add_argument('--no-native-video-tokens', action='store_true')
+    train.add_argument('--no-forensic-stream', action='store_true', help='Disable Stream A forensic bank on datasets without pixel-forgery labels')
+    train.add_argument('--no-claim-conditioning', action='store_true', help='Ablation: disable claim-conditioned Stream B queries')
+    train.add_argument('--use-temporal-selector', action='store_true', help='Enable claim-conditioned temporal selector over 1 fps scan caches')
+    train.add_argument('--selector-dim', type=int, default=256)
     train.add_argument('--no-gradient-checkpointing', action='store_true')
+    train.add_argument('--check-gradients', action='store_true', help='Cluster smoke check: require finite nonzero LoRA, DSVA and selection gradients')
 
     # 3. eval
     ev = sub.add_parser('eval', help='Run single-pass DSVA evaluation on a test manifest')
@@ -121,6 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument('--max-text-tokens', type=int)
     ev.add_argument('--max-new-tokens', type=int, default=160)
     ev.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'), default='bf16')
+    ev.add_argument('--banner-classifier', help='Optional trained banner_clf.pt checkpoint')
 
     return parser
 
@@ -183,6 +244,135 @@ def main(argv: list[str] | None = None) -> int:
             'output': args.output,
         }
         write_json(f'{args.output}.merge_summary.json', summary)
+    elif args.command == 'make-banner-pairs':
+        rows = make_banner_evaluation_pairs(read_rows(args.manifest), args.video_dir, args.banner_text, args.seed)
+        write_rows(args.output, rows)
+        summary = {'examples': len(rows), 'source_videos': len(rows)//3, 'output': args.output}
+    elif args.command == 'train-banner-clf':
+        records = read_rows(args.manifest)[: args.max_videos]
+        if not records or any(r.get('split') != 'train' for r in records):
+            raise ValueError('train-banner-clf requires records explicitly assigned to the training split')
+        box_feats, box_labels = [], []
+        real_negatives = 0
+        rng = random.Random(args.seed)
+        for idx, rec in enumerate(records):
+            try:
+                sample = sample_record_video(rec, num_frames=args.num_frames, target_hw=(224, 224))
+            except (FileNotFoundError, ValueError):
+                continue
+            aug_frames, syn_boxes = render_synthetic_banner_on_frames(
+                sample.frames,
+                banner_text=str(rec.get('claim') or 'Breaking news update'),
+                seed=args.seed + idx,
+            )
+            # Real moving text boxes are conservative, weak scene-text negatives. Preserve
+            # audited-box support for stationary signs without requiring a new dataset.
+            raw = extract_native_ocr_boxes(rec['video_path'], sample.source_indices, sample.times,
+                                           backend=args.ocr_backend)
+            real_boxes = [[] for _ in range(len(sample.frames))]
+            for b in raw:
+                real_boxes[b['frame_index']].append(OCRBox(b['x1'], b['y1'], b['x2'], b['y2'], b['text'], b['frame_index']))
+            real_features = compute_ocr_box_features(real_boxes, frames_rgb=sample.frames)
+            negatives = []
+            sizes = []
+            for frame_boxes, features in zip(real_boxes, real_features):
+                for box, feat in zip(frame_boxes, features):
+                    if 0.01 < feat[6] < 0.12 and feat[7] == 0 and 0.15 < feat[5] < 0.85:
+                        negatives.append(feat)
+                        sizes.append((feat[2], feat[3]))
+            real_negatives += len(negatives)
+            box_feats.extend(negatives)
+            box_labels.extend([0.0]*len(negatives))
+            syn_boxes = synthetic_word_boxes(syn_boxes, seed=args.seed+idx, sizes=sizes)
+            # Match synthetic positive/negative sizes. Width alone must not reveal the label.
+            n_f = len(aug_frames)
+            combined_boxes: list[list[OCRBox]] = [[] for _ in range(n_f)]
+            combined_labels: list[list[float]] = [[] for _ in range(n_f)]
+            dx = rng.uniform(0.04, 0.10) * rng.choice((-1.0, 1.0))
+            base_x = rng.uniform(0.15, 0.55)
+            base_y = rng.uniform(0.35, 0.72)
+            neg_w = syn_boxes[0][0].x2-syn_boxes[0][0].x1
+            neg_h = syn_boxes[0][0].y2-syn_boxes[0][0].y1
+            for t in range(n_f):
+                for b in syn_boxes[t]:
+                    combined_boxes[t].append(b)
+                    combined_labels[t].append(1.0)
+                sx1 = min(max(base_x + dx * t, 0.02), 0.98-neg_w)
+                combined_boxes[t].append(
+                    OCRBox(x1=sx1, y1=base_y, x2=sx1 + neg_w, y2=min(base_y + neg_h, 0.96), text='SCENE', frame_index=t)
+                )
+                combined_labels[t].append(0.0)
+            feats_nested = compute_ocr_box_features(combined_boxes, frames_rgb=aug_frames)
+            for f_list, l_list in zip(feats_nested, combined_labels):
+                box_feats.extend(f_list)
+                box_labels.extend(l_list)
+        if args.audited_boxes:
+            for row in read_rows(args.audited_boxes):
+                if row.get('split') != 'train':
+                    raise ValueError('Audited banner boxes must come from training sources')
+                if isinstance(row.get('features'), list) and row.get('is_banner') in (0, 1, True, False):
+                    box_feats.append([float(v) for v in row['features']])
+                    box_labels.append(float(bool(row['is_banner'])))
+        summary = train_banner_classifier_from_samples(box_feats, box_labels, args.output, seed=args.seed)
+        summary['real_scene_weak_negatives'] = real_negatives
+    elif args.command == 'scan-videos':
+        import torch
+        from transformers import Qwen2_5_VLForConditionalGeneration
+
+        records = read_rows(args.manifest)
+        if not records:
+            raise ValueError('Scan manifest is empty')
+        dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'fp32': torch.float32}[args.precision] if torch.cuda.is_available() else torch.float32
+        base_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            args.model,
+            dtype=dtype,
+            revision=args.model_revision,
+            device_map={'': 'cuda:0'} if torch.cuda.is_available() else None,
+        )
+        base_model.eval()
+        vision_cfg = base_model.config.vision_config
+        encode_fn = make_qwen_vit_frame_encoder(
+            base_model, patch_size=int(vision_cfg.patch_size), merge_size=int(vision_cfg.spatial_merge_size)
+        )
+        b_clf = BannerClassifier.load(args.banner_classifier) if args.banner_classifier else None
+        cache_root = Path(args.cache_dir)
+        cache_root.mkdir(parents=True, exist_ok=True)
+        updated, scanned, failed = [], 0, 0
+        for rec in records:
+            out_rec = dict(rec)
+            v_path = rec.get('video_path')
+            if v_path and Path(v_path).is_file():
+                target_cache = cache_root / f"{rec['sample_id']}.scan.pt"
+                try:
+                    existing_boxes = rec['ocr'].get('boxes') if isinstance(rec.get('ocr'), dict) and rec['ocr'].get('boxes') else None
+                    extract_and_cache_video_scan(
+                        video_path=v_path,
+                        cache_path=target_cache,
+                        encode_frames_fn=encode_fn,
+                        scan_fps=args.scan_fps,
+                        max_scan_frames=args.max_scan_frames,
+                        scan_hw=(args.image_size, args.image_size),
+                        ocr_backend=args.ocr_backend,
+                        existing_ocr_boxes=existing_boxes,
+                        banner_classifier=b_clf,
+                    )
+                    out_rec['scan_cache_path'] = str(target_cache.resolve())
+                    out_rec.pop('scan_error', None)
+                    scanned += 1
+                except Exception as error:
+                    failed += 1
+                    out_rec['scan_error'] = str(error)
+                    out_rec.pop('scan_cache_path', None)
+            else:
+                failed += 1
+                out_rec['scan_error'] = 'Source video is missing'
+                out_rec.pop('scan_cache_path', None)
+            updated.append(out_rec)
+        write_rows(args.output, updated)
+        summary = {'total_examples': len(records), 'scanned': scanned, 'failed': failed, 'output': args.output}
+        if failed:
+            write_json(f'{args.output}.scan_summary.json', summary)
+            raise RuntimeError(f'{failed} scans failed. See scan_error in {args.output}. Repair and re-run scan-videos.')
     elif args.command == 'train':
         cfg = DSVATrainConfig(
             model_name_or_path=args.model, model_revision=args.model_revision,
@@ -200,7 +390,12 @@ def main(argv: list[str] | None = None) -> int:
             lambda_attrib=args.lambda_attrib,
             lambda_orth=args.lambda_orth,
             lambda_temp=args.lambda_temp,
+            lambda_visual_evidence=args.lambda_visual_evidence,
+            lambda_banner_inv=args.lambda_banner_inv,
             splice_prob=args.splice_prob,
+            context_dropout_prob=args.context_dropout_prob,
+            banner_aug_prob=args.banner_aug_prob,
+            banner_classifier_path=args.banner_classifier,
             max_text_tokens=args.max_text_tokens,
             batch_size=args.batch_size,
             grad_accum_steps=args.grad_accum_steps,
@@ -219,7 +414,12 @@ def main(argv: list[str] | None = None) -> int:
             resume_from=args.resume_from, checkpoint_every=args.checkpoint_every,
             allow_event_overlap=args.allow_event_overlap, context_encoding=args.context_encoding,
             include_native_video_tokens=not args.no_native_video_tokens,
+            use_forensic_stream=not args.no_forensic_stream,
+            use_claim_conditioning=not args.no_claim_conditioning,
+            use_temporal_selector=args.use_temporal_selector,
+            selector_dim=args.selector_dim,
             gradient_checkpointing=not args.no_gradient_checkpointing, lora_only=args.lora_only,
+            check_gradients=args.check_gradients,
         )
         summary = run_training_from_manifests(args.train_manifest, args.val_manifest, cfg)
     elif args.command == 'eval':
@@ -234,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             max_text_tokens=args.max_text_tokens,
             max_new_tokens=args.max_new_tokens,
             precision=args.precision,
+            banner_classifier_path=args.banner_classifier,
         )
     else:
         raise ValueError(f'Unknown command: {args.command}')

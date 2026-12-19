@@ -4,6 +4,34 @@ Status: the user authorised implementation of the review fixes. Dataset download
 
 Objective: a learned video processing model based on DSVA. D-SEGN and alternative architectures are outside the current scope.
 
+## Cluster readiness follow-up on 20 December 2026
+
+Keep Qwen scan features, the current discrete selection, and one relaxation temperature for the first experiment. A second sampling temperature is optional. Temperature placement in a straight-through relaxation is not by itself a bug. The cached-feature gradient proxy remains an experimental adaptation and is not presented as Q-Frame's training method or established SOTA.
+
+The cluster smoke job now runs the guarded component tests and checkpoint-resume test, then requires finite nonzero LoRA, DSVA, selector and selected-score gradients in two real-backbone steps. The component test checks the verdict gradient independently of auxiliary losses. Smoke-training rows need more than eight scan candidates. The job also checks reloaded-checkpoint generation and rejects invalid predictions or absent selected source indices. The full training script accepts a resume checkpoint as argument 6. These checks are prepared for the cluster; they have not been run locally.
+
+Local follow-up verification: 34 relevant tests passed and 3 cluster-only tests were skipped. The checks used mocked model/media calls, annotation fixtures and supplied gradient values. No model was constructed, run or differentiated. Twenty Python files and the embedded smoke-job Python parsed, all five Slurm scripts passed shell syntax checks, and Git whitespace checks passed. The dispatch checks also caught and fixed an empty-array issue in the smoke job on older Bash. No data or model weights were downloaded, and no preprocessing or training ran locally. Latest changes still need to be committed and pushed before the cluster pull.
+
+## Revised implementation follow-up on 19 December 2026
+
+The user approved the lighter fixes after the v2 code review. The implementation now chooses source windows before decoding them for the verifier. The selector uses a biased soft-feature proxy for training. It does not differentiate through video decoding. The mean claim embedding remains the relevance query, and Qwen reads the complete ordered claim.
+
+Native visual tokens before the visual-status boundary use masked frames. Original-view forensic summaries remain optional and follow the boundary. Context localization requires interval labels. Unsupported-content and title-mismatch labels no longer create positive conflict intervals.
+
+Scan failures now stop the job with per-example causes. Required scans and source videos are checked. OCR boxes retain source identity, and uniform controls use the same scan candidate pool as learned selection. The scan job requires an explicitly trained banner checkpoint and cannot create one from validation or test clips.
+
+The helper uses synthetic word-sized positives with matched negative sizes. Conservative moving OCR detections from training clips supply weak scene-text negatives. Stationary-sign annotations remain optional. These automatic negative labels can be wrong and need a held-out quality audit.
+
+Occlusion stability defaults to zero and has a descriptive CLI alias. It adds no paired 7B training pass. Paired evaluation renders clean, blank-banner and text-banner versions with the same codec. The blank banner matches background color and area. The target claim, transcript and frozen search remain fixed. Altered visual labels stay unknown when occlusion can remove evidence. This test requires checked conflicting banner text and runs only on the cluster.
+
+Context dropout defaults to zero. If enabled, affected examples train visual auxiliary objectives without verdict, mechanism or explanation loss. The new preflight output reports visual-label coverage. A FakeVV-only ablation can disable visual-evidence loss.
+
+Cache metadata checks video and classifier identity, encoder revision/dtype, resolution, scan rate and supplied OCR. Source hashes are reused within a process while size and modification time remain unchanged. New preprocessing uses a new evaluation output. Exact optimizer resumption still preserves its recorded inputs. Existing scan caches need a rebuild through scan-videos.
+
+Local verification completed with 21 passing tests and 3 cluster-only tests skipped. Two cache tests were repeated after the hash lookup optimization. Twenty Python files parsed, five Slurm scripts passed shell syntax checks, and four Slurm command-dispatch cases passed with Python execution mocked. No dataset or model weights were downloaded. No media was prepared, no model was trained, and no model backward pass was run. Real-backbone gradients, memory, runtime, checkpoint equivalence and natural-video mask quality remain cluster checks.
+
+The Fact-R1 trace importer is still outside this change. No dataset files or training jobs were started. The review findings below and in the v2 review describe their earlier implementation state.
+
 Training handoff preparation (2026-12-19): align the wrapper's orthogonality default with the training CLI (`0.0`); let the preparation job accept calibration and human-audit files, and stop before teacher export when neither is supplied. Add the Serper key placeholder to `.env.example` and exclude local output, logs, and model-cache directories from Git. Only static and mocked checks are run locally. The Fact-R1 training trace importer remains pending; this handoff does not add that dataset to training.
 
 Handoff checks: 21 Python files parsed, all four Slurm scripts passed shell syntax checks, and seven preparation-script cases passed with Python commands mocked. Project metadata parsed, the scoped credential-pattern scan was clear, and Git excludes the local environment, output, log, and model-cache paths. These checks did not load a model, process dataset media, or run training.

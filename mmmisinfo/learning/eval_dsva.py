@@ -8,8 +8,9 @@ from pathlib import Path
 
 import torch
 
-from ..video.annotations import MECHANISM_NAMES
+from ..video.annotations import MECHANISM_NAMES, VISUAL_EVIDENCE_NAMES
 from ..video.data import digest, file_digest, read_rows, write_json, write_rows
+from .banner_detector import BannerClassifier
 from .dataset import DSVAVideoDataset
 from .dsva_adapter import DSVAConfig
 from .dsva_qwen_vl import Qwen25VLWithDSVA
@@ -102,6 +103,24 @@ def compute_evaluation_metrics(rows):
             if kind in ('visual_manipulation', 'cross_modal_conflict'):
                 temporal.append(compute_intervals_iou(predicted, row['gold_temporal_spans'], row['duration_seconds']))
     labelled_heads = [v['f1'] for v in attribution.values() if v['known_labels']]
+    visual_evidence = {}
+    for i, name in enumerate(VISUAL_EVIDENCE_NAMES):
+        vis_labelled = []
+        for row in rows:
+            target = (row.get('gold_visual_evidence') or [None, None])[i]
+            weights = row.get('visual_evidence_weights', [1.0, 1.0])
+            if target in (0, 1) and weights[i] == 1:
+                p = (row.get('visual_evidence_probs') or {}).get(name)
+                vis_labelled.append((target, int(p >= 0.5) if p is not None else None))
+        visual_evidence[name] = {
+            **_prf1(
+                sum(g == p == 1 for g, p in vis_labelled),
+                sum(g == 0 and p == 1 for g, p in vis_labelled),
+                sum(g == 1 and p != 1 for g, p in vis_labelled),
+            ),
+            'known_labels': len(vis_labelled),
+        }
+    vis_labelled_f1s = [v['f1'] for v in visual_evidence.values() if v['known_labels']]
     summary = {'examples': len(rows), 'valid_decisions': len(valid), 'invalid_or_failed': len(rows)-len(valid),
                'coverage': len(valid)/len(rows), 'accuracy': correct/len(rows),
                'valid_decision_accuracy': correct/len(valid) if valid else None,
@@ -110,6 +129,10 @@ def compute_evaluation_metrics(rows):
                'attribution': {'evaluated_examples': evaluated, 'subset_exact_match': exact/evaluated if evaluated else None,
                                'macro_f1': sum(labelled_heads)/len(labelled_heads) if labelled_heads else None,
                                'per_mechanism': attribution},
+               'visual_evidence': {
+                   'macro_f1': sum(vis_labelled_f1s)/len(vis_labelled_f1s) if vis_labelled_f1s else None,
+                   'per_head': visual_evidence,
+               },
                'authentic_pixel_invariance': {'authentic_clips': len(authentic), 'scored_clips': len(authentic_scored),
                    'clip_forensic_fpr': sum(any(p >= .5 for p in r['forensic_tubelet_probs']) for r in authentic_scored)/len(authentic_scored) if authentic_scored else None,
                    'tubelet_forensic_fpr': sum(p >= .5 for p in tubelets)/len(tubelets) if tubelets else None}}
@@ -119,6 +142,23 @@ def compute_evaluation_metrics(rows):
             'IoU@0.3': sum(x >= .3 for x in temporal)/len(temporal),
             'IoU@0.5': sum(x >= .5 for x in temporal)/len(temporal),
             'protocol': 'Diagnostic exact interval union IoU over observed windows; not official GroundLie360 or POVFNDB metrics.'}
+    pairs = {}
+    for row in rows:
+        if row.get('evaluation_pair_id') and row.get('evaluation_condition'):
+            pairs.setdefault(row['evaluation_pair_id'], {})[row['evaluation_condition']] = row
+    complete = [g for g in pairs.values() if all(c in g for c in ('clean', 'neutral', 'banner'))]
+    if complete:
+        def right(row):
+            return not row.get('error') and row['decision'].get('verdict') == row['expected_verdict']
+        neutral_correct = [g for g in complete if right(g['neutral'])]
+        summary['banner_pairs'] = {
+            'complete_source_groups': len(complete), 'incomplete_source_groups': len(pairs)-len(complete),
+            'accuracy': {c: sum(right(g[c]) for g in complete)/len(complete) for c in ('clean', 'neutral', 'banner')},
+            'neutral_correct_groups': len(neutral_correct),
+            'neutral_to_banner_error_rate': (sum(not right(g['banner']) for g in neutral_correct)/len(neutral_correct)
+                                             if neutral_correct else None),
+            'all_conditions_correct': sum(all(right(r) for r in g.values()) for g in complete)/len(complete),
+        }
     return summary
 
 
@@ -147,7 +187,9 @@ def evaluate_dsva_loop(model, tokenizer, eval_dataset, output_jsonl, batch_size=
         for source in [record.get('video_path')] + [f.get('path') for f in record.get('frames', [])]:
             if source and Path(source).is_file() and source not in media:
                 media[source] = file_digest(source)
+    from .train_dsva import prepare_temporal_batch, preprocessing_identity
     config = {'schema_version': 2, 'model': _model_fingerprint(model), 'manifest': digest(eval_dataset.records),
+              'preprocessing_files': preprocessing_identity(eval_dataset),
               'media': media, 'num_frames': eval_dataset.num_frames, 'image_size': list(eval_dataset.target_hw),
               'dsva': model.dsva_config.to_dict(), 'max_text_tokens': max_text_tokens, 'max_new_tokens': max_new_tokens}
     if config_path.exists() and json.loads(config_path.read_text()) != config:
@@ -161,6 +203,8 @@ def evaluate_dsva_loop(model, tokenizer, eval_dataset, output_jsonl, batch_size=
         raise ValueError('Evaluation output has unknown sample IDs')
     def failed(record, error):
         return {'sample_id': record['sample_id'], 'expected_verdict': record['expected_verdict'],
+                'evaluation_pair_id': record.get('evaluation_pair_id'),
+                'evaluation_condition': record.get('evaluation_condition'),
                 'decision': {'verdict': None, 'parsed_ok': False}, 'error': str(error)}
     pending = [i for i, r in enumerate(eval_dataset.records) if r['sample_id'] not in latest
                or latest[r['sample_id']]['decision'].get('verdict') not in ('real', 'fake')]
@@ -175,6 +219,8 @@ def evaluate_dsva_loop(model, tokenizer, eval_dataset, output_jsonl, batch_size=
         if items:
             batch = collator(items)
             try:
+                batch = prepare_temporal_batch(model, tokenizer, batch, eval_dataset, max_text_tokens, False)
+                items = batch.pop('_prepared_items', items)
                 generations = model.generate_structured(batch, tokenizer=tok, max_new_tokens=max_new_tokens)
             except Exception as error:
                 generations = [None]*len(items)
@@ -188,9 +234,17 @@ def evaluate_dsva_loop(model, tokenizer, eval_dataset, output_jsonl, batch_size=
                     gen.update(verdict=None, parsed_ok=False, parse_error='unsupported_timestamps')
                 latest[item['sample_id']] = {
                     'sample_id': item['sample_id'], 'source_video_id': item.get('source_video_id'),
+                    'evaluation_pair_id': item.get('evaluation_pair_id'),
+                    'evaluation_condition': item.get('evaluation_condition'),
                     'dataset': item['dataset'], 'expected_verdict': item['expected_verdict'],
                     'decision': {k: gen[k] for k in ('verdict', 'active_mechanisms', 'key_timestamps', 'findings', 'parsed_ok', 'parse_error')},
                     'attribution_probs': gen['attribution_probs'], 'gold_mechanisms': item['mechanism_targets'] if model.dsva_config.enabled else [None]*3,
+                    'visual_evidence_probs': gen.get('visual_evidence_probs', {}),
+                    'gold_visual_evidence': item.get('visual_evidence_targets', [-1.0, -1.0]) if model.dsva_config.enabled else [None, None],
+                    'visual_evidence_weights': item.get('visual_evidence_weights', [0.0, 0.0]),
+                    'selector_null_prob': gen.get('selector_null_prob'),
+                    'selected_scan_indices': gen.get('selected_scan_indices', []),
+                    'selected_source_indices': item.get('selected_source_indices', []),
                     'mechanism_weights': item['mechanism_weights'], 'mechanism_source': item['mechanism_source'],
                     'mechanism_label_sources': item['mechanism_label_sources'],
                     'visual_target': item['visual_target'], 'authentic_pixels': item['authentic_pixels'],
@@ -210,7 +264,7 @@ def evaluate_dsva_loop(model, tokenizer, eval_dataset, output_jsonl, batch_size=
 
 def run_evaluation_from_checkpoint(manifest_path, checkpoint_dir, output_jsonl,
         model_name_or_path=None, num_frames=None, image_size=None, batch_size=1,
-        max_text_tokens=None, max_new_tokens=160, precision='bf16'):
+        max_text_tokens=None, max_new_tokens=160, precision='bf16', banner_classifier_path=None):
     checkpoint = Path(checkpoint_dir)
     meta = json.loads((checkpoint/'dsva_config.json').read_text())
     if meta.get('schema_version') != 2:
@@ -229,10 +283,15 @@ def run_evaluation_from_checkpoint(manifest_path, checkpoint_dir, output_jsonl,
         lora_rank=meta['lora_rank'], lora_alpha=meta['lora_alpha'], lora_dropout=meta['lora_dropout'],
         lora_targets=tuple(meta['lora_targets']))
     model.load_adapter(checkpoint)
+    banner_clf = BannerClassifier.load(banner_classifier_path) if banner_classifier_path else None
+    if preprocessing.get('banner_clf_sha256') != getattr(banner_clf, 'checkpoint_sha256', None):
+        raise ValueError('Supply the banner classifier used by this checkpoint')
     vision = model.base_model.config.vision_config
     size = image_size or preprocessing.get('image_size', 224)
     dataset = DSVAVideoDataset(manifest_path, num_frames=num_frames or preprocessing.get('num_frames', 16),
         target_hw=(size, size), patch_size=vision.patch_size,
-        temporal_patch_size=vision.temporal_patch_size, merge_size=vision.spatial_merge_size)
+        temporal_patch_size=vision.temporal_patch_size, merge_size=vision.spatial_merge_size,
+        banner_classifier=banner_clf,
+        use_temporal_selector=model.dsva_config.use_temporal_selector and model.dsva_config.enabled)
     return evaluate_dsva_loop(model, processor, dataset, output_jsonl, batch_size,
                               max_text_tokens or preprocessing.get('max_text_tokens', 768), max_new_tokens)
