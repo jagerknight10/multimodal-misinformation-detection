@@ -41,6 +41,9 @@ def audit_splits(splits, allow_event_overlap=False):
             owners['sample'][sid].add(split)
             if row.get('source_video_id'):
                 owners['source'][(row.get('dataset', ''), row['source_video_id'])].add(split)
+                owners['related_video'][(row.get('dataset', ''), str(row['source_video_id']))].add(split)
+            for related in row.get('related_video_ids') or []:
+                owners['related_video'][(row.get('dataset', ''), str(related))].add(split)
             if row.get('event_group_id'):
                 owners['event'][(row.get('dataset', ''), row['event_group_id'])].add(split)
             path = row.get('video_path')
@@ -62,7 +65,7 @@ def audit_splits(splits, allow_event_overlap=False):
                 owners['perceptual'][row['video_perceptual_hash']].add(split)
     overlaps = {kind: [str(key) for key, found in values.items() if len(found) > 1]
                 for kind, values in owners.items()}
-    for kind in ('sample', 'source', 'video_sha256', 'frame_path'):
+    for kind in ('sample', 'source', 'video_sha256', 'frame_path', 'related_video'):
         if overlaps.get(kind):
             raise ValueError(f'Cross-split {kind} overlap: {overlaps[kind][:5]}')
     if overlaps.get('event') and not allow_event_overlap:

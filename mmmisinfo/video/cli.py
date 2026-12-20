@@ -17,6 +17,7 @@ from .evidence import freeze_evidence
 from .media import inspect_video
 from .preparation import prepare_records
 from .runner import run
+from .training_data import load_fakevv_grpo_training
 
 
 def parser():
@@ -32,6 +33,15 @@ def parser():
     convert.add_argument('--output', type=Path, required=True)
     convert.add_argument('--max-videos', type=int)
     convert.add_argument('--seed', type=int, default=20261125)
+    grpo = commands.add_parser('import-fakevv-grpo', help='Import checked FakeVV verdict pairs; exclude auxiliary tasks and test videos')
+    grpo.add_argument('--annotations', type=Path, required=True)
+    grpo.add_argument('--title-metadata', type=Path, required=True)
+    grpo.add_argument('--official-test-annotations', type=Path, required=True)
+    grpo.add_argument('--exclude-manifest', type=Path, action='append', default=[])
+    grpo.add_argument('--video-root', type=Path, required=True)
+    grpo.add_argument('--output', type=Path, required=True)
+    grpo.add_argument('--max-videos', type=int)
+    grpo.add_argument('--seed', type=int, default=42)
     fakett = commands.add_parser('import-fakett', help='Import FakeTT annotations and optional official split')
     fakett.add_argument('--annotations', type=Path, required=True)
     fakett.add_argument('--video-root', type=Path, required=True)
@@ -64,7 +74,7 @@ def parser():
     download = commands.add_parser('download-media', help='Download only the FakeVV media named in a manifest')
     download.add_argument('--manifest', type=Path, required=True)
     download.add_argument('--hf-split', choices=['test', 'train'], default='test',
-                          help='Hugging Face fanrui00 FakeVV split repository (FakeVV_testset vs FakeVV_trainset)')
+                          help='Direct-file test release; train is archive-only and this command rejects it')
     download.add_argument('--videos', action='store_true', help='Also download the raw video files')
     download.add_argument('--videos-only', action='store_true',
                           help='Download only raw videos for prepare --sample-video')
@@ -142,6 +152,12 @@ def main(argv=None):
         report = audit(records)
         args.output.with_suffix('.audit.json').write_text(json.dumps(report, indent=2))
         print(json.dumps(report, indent=2))
+    elif args.command == 'import-fakevv-grpo':
+        records, report = load_fakevv_grpo_training(args.annotations, args.title_metadata,
+            args.official_test_annotations, args.video_root, args.max_videos, args.seed, args.exclude_manifest)
+        write_rows(args.output, records)
+        write_json(args.output.with_suffix('.audit.json'), report)
+        print(json.dumps({k: v for k, v in report.items() if k != 'rejected_sources'}, indent=2))
     elif args.command == 'import-fakett':
         records = load_fakett(args.annotations, args.video_root, args.split_file, args.frame_root)
         write_rows(args.output, records)
@@ -194,6 +210,9 @@ def main(argv=None):
         write_json(args.output_dir / 'split.json', report)
         print(json.dumps(report, indent=2))
     elif args.command == 'download-media':
+        if args.hf_split == 'train':
+            raise ValueError('FakeVV training media are stored in tar.gz archives, not individual MP4 URLs. '
+                             'Download and extract selected archives on the cluster first.')
         if args.max_new_files < 1:
             raise ValueError('max-new-files must be positive')
         frame_repo = 'FakeVV_trainset' if args.hf_split == 'train' else 'FakeVV_testset'

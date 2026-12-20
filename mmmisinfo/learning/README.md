@@ -1,6 +1,6 @@
 # DSVA learning pipeline
 
-Dataset downloads, model-weight downloads, data preparation, GPU checks, and training belong on the cluster. Do not run them in the local workspace. Local checks are limited to static checks and tests that do not train a model.
+Large video downloads, model-weight downloads, GPU checks, and training belong on the cluster. On 20 December 2026 the user authorised temporary local downloads and checks of files below 200 MB, followed by deletion. Annotation checks and small parser fixtures can run locally. Model execution and training checks remain on the cluster.
 
 The primary model is Qwen2.5-VL with a claim-conditioned window selector, DSVA and LoRA. Qwen3-VL and D-SEGN are outside this implementation. Prediction improvements remain an experimental question.
 
@@ -137,9 +137,27 @@ Prepare raw data and stage the Qwen model weights on the cluster using the appli
 
 ## Grounding and dataset limits
 
-GroundLie360 import supports the official CSV field names and retains its original scene-transition annotations. Speech intervals are not visual manipulation intervals. Explicit second-based visual intervals are supported; frame-index/scene-transition conversion requires source timing and the official task protocol. The reported interval IoU is a sampled-window diagnostic, not the paper's official temporal-edit F1. POVFNDB key-element locations are not anomaly masks.
+GroundLie360 import supports the official CSV field names, large scene/transcript fields, title-span annotations and related-video IDs. Related source or auxiliary video IDs cannot cross splits. The released CSV does not contain train/val/test membership. Create and record a partition that preserves related-video groups before calling an importer with `--split`; the paper's 70/15/15 ratio alone does not supply its exact membership. Speech intervals are not visual manipulation intervals. Explicit second-based visual intervals are supported; frame-index/scene-transition conversion requires source timing and the official task protocol. The reported interval IoU is a sampled-window diagnostic, not the paper's official temporal-edit F1. POVFNDB key-element locations are not anomaly masks.
 
 RAVM audio manipulation is recorded separately. This model processes video, OCR, and speech text; it has no acoustic forgery detector. Validate the released RAVM schema and provenance fields before making dataset-wide attribution claims.
+
+### Checked FakeVV training import
+
+Use `import-fakevv-grpo` for the released `grpo_train_data.jsonl`. The older `import-fakevv` command expects the test-set message schema. The training file mixes FakeVV, FakeTT, FakeSV, captioning and OCR tasks. Its FakeVV rows include label conflicts, so passing it directly to training is unsafe. See the [release audit](../../reports/video_extension/training_data_audit_2026-12-20.md).
+
+```bash
+python3 -m mmmisinfo.video import-fakevv-grpo \
+  --annotations grpo_train_data.jsonl \
+  --title-metadata caption_metadata.jsonl \
+  --official-test-annotations fakevv_test_data.json \
+  --video-root data/video/FakeVV/train_videos \
+  --max-videos 2500 --seed 42 \
+  --output train_fakevv_candidates.jsonl
+```
+
+This example checks 2,500 complete source pairs; it does not download their videos or select the final study cohort. The importer excludes non-FakeVV tasks, every official test source, incomplete pairs and sources with conflicting title labels. Labels are never flipped to match the metadata. It retains provided speech where present. It does not import generated captions, source articles, solution entity strings, reasoning traces or visual/forensic labels. The audited release has 4,847 eligible pairs. Its title metadata also includes all 997 test videos and must not be treated as training-only metadata. The CoT rationale importer remains outside this change.
+
+Training videos are distributed in large `.tar.gz` archives. `download-media --hf-split train` now stops before requesting nonexistent individual MP4 URLs. Archive selection, member layout, actual video overlap and extraction still need a cluster check. Sampling random video IDs across the entire repository can require reading many archives; inspect a bounded archive pool before fixing the final subset. Keep video pairs together and record any held-out validation membership explicitly.
 
 ## Verification
 

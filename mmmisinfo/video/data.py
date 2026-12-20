@@ -217,8 +217,16 @@ def _parse_publish_timestamp(value):
 
 def _read_json_or_jsonl(path):
     if Path(path).suffix.lower() == '.csv':
-        with Path(path).open(encoding='utf-8-sig', newline='') as stream:
-            return list(csv.DictReader(stream))
+        # The official GroundLie360 scene/box annotations exceed csv's 128 KiB
+        # field default. Bound a field by the local file size and restore the
+        # process-wide setting after reading.
+        previous_limit = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(previous_limit, Path(path).stat().st_size))
+            with Path(path).open(encoding='utf-8-sig', newline='') as stream:
+                return list(csv.DictReader(stream))
+        finally:
+            csv.field_size_limit(previous_limit)
     text = Path(path).read_text(encoding='utf-8').strip()
     if not text:
         return []
@@ -445,9 +453,18 @@ def load_groundlie360(annotations, video_root, split=None):
                 'contradictory_content_span', 'contradictory_span',
                 'unsupported_content_span', 'unsupported_span',
                 'false_title_span', 'false_speech_span', 'third_level_annotation',
+                'title_third_level_annotation',
             )
             if row.get(key) not in (None, '', [])
         }
+        related = set()
+        for key in ('debunking_videoid', 'original_videoid', 'evidence_videoid'):
+            values = row.get(key) or []
+            if isinstance(values, str):
+                values = ast.literal_eval(values)
+            if not isinstance(values, (list, tuple)):
+                raise ValueError(f'{key} must be a list of related video IDs')
+            related.update(str(value).strip() for value in values if value is not None and str(value).strip())
         spans = []
         raw_spans = row.get('temporal_spans') or row.get('temporal_grounding') or []
         if isinstance(raw_spans, str):
@@ -477,6 +494,7 @@ def load_groundlie360(annotations, video_root, split=None):
             'visual_evidence_weights': [float(vis_contradicts is not None), float(vis_unsupported is not None)],
             'fake_types': sorted(fake_types),
             'disputed_text_spans': disputed_spans,
+            'related_video_ids': sorted(related),
             'authentic_pixels': authentic_pixels,
             'visual_manipulation_target': visual,
             'mechanism_source': 'annotation',
